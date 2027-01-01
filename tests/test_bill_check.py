@@ -254,4 +254,104 @@ forge = write_bill("forge.json", {
 code, out = cli("check", forge)
 ok(code == 1 and "\nPASS: reconciled." not in out, (code, out))
 
+# --- D-class defects (post-merge re-review) ---
+# D1: dining/Dining split must error, not silently count only "dining"
+bill = {"currency": "USD", "total": 100,
+        "items": [{"name": "D", "amount": 60, "category": "dining"},
+                  {"name": "D2", "amount": 40, "category": "Dining"}]}
+ctx, e = reconcile(bill); ok(not e, e)
+lines, e, code = ihg_voucher.run(bill, ctx, {"voucher_value_local": 20})
+ok(any("only by case/whitespace" in x for x in e), (lines, e))
+ok(not any("Vouchers to use" in l for l in lines), lines)
+# Whitespace variant and configured-category variant likewise
+bill["items"][1]["category"] = " dining"
+ctx, _ = reconcile(bill)
+lines, e, code = ihg_voucher.run(bill, ctx, {"voucher_value_local": 20})
+ok(any("only by case/whitespace" in x for x in e), (lines, e))
+bill["items"][1]["category"] = "Dining"
+ctx, _ = reconcile(bill)
+lines, e, code = ihg_voucher.run(bill, ctx,
+    {"dining_category": "Dining", "voucher_value_local": 20})
+ok(any("only by case/whitespace" in x for x in e), (lines, e))
+
+# D1b: global tip_category "Dining" beside "dining" items errors in plugin
+bill = {"currency": "USD", "total": 117, "tip": 17, "tip_category": "Dining",
+        "items": [{"name": "D", "amount": 100, "category": "dining"}]}
+ctx, e = reconcile(bill); ok(not e, e)
+lines, e, code = ihg_voucher.run(bill, ctx, {"voucher_value_local": 20})
+ok(any("only by case/whitespace" in x for x in e), (lines, e))
+
+# D1c: non-zero global tip without tip_category is an input error (exit 3),
+# never silently "other"; zero tip needs no category
+ctx, e = reconcile({"total": 117, "tip": 17,
+                    "items": [{"name": "D", "amount": 100, "category": "dining"}]})
+ok(ctx is None and any("tip_category is required" in x for x in e), e)
+ctx, e = reconcile({"total": 100, "tip": 0,
+                    "items": [{"name": "D", "amount": 100, "category": "dining"}]})
+ok(ctx is not None and not e, e)
+notipcat = write_bill("notipcat.json", {
+    "currency": "USD", "total": 117, "tip": 17,
+    "items": [{"name": "D", "amount": 100, "category": "dining"}]})
+code, out = cli("check", notipcat)
+ok(code == 3 and "tip_category is required" in out, (code, out))
+
+# D5: misspelled/unknown config keys error instead of being ignored
+for cfg, frag in [
+    ({"voucher_value_local": 20, "payble": 0}, "unknown config key 'payble'"),
+    ({"voucher_value_local": 20, "expected_voucher": 5},
+     "unknown config key 'expected_voucher'"),
+    ({"ambassador": {"usd_rat": 0.9}}, "unknown config key 'ambassador.usd_rat'"),
+]:
+    lines, e, code = plugin(100, cfg)
+    ok(any(frag in x for x in e), (cfg, lines, e))
+typo = write_bill("typo.json", {
+    "currency": "USD", "total": 100,
+    "items": [{"name": "D", "amount": 100, "category": "dining"}],
+    "plugins": ["ihg_voucher"],
+    "plugin_config": {"ihg_voucher": {"voucher_value_local": 20, "payble": 0}}})
+code, out = cli("check", typo)
+ok(code == 1 and "unknown config key 'payble'" in out, (code, out))
+
+# D4: payable cross-check is exact; 0.004 off (3-decimal currency) FAILs
+lines, e, code = plugin(100, {"voucher_value_local": 20,
+                              "payable": Decimal("0.004")})
+ok(any("payable mismatch" in x for x in e), (lines, e))
+ok(any("bill 0.004" in l for l in lines), lines)
+
+# D2/D2b: plugin name with trailing newline is invalid (exit 3), fullmatch
+try:
+    load_plugin("ihg_voucher\n")
+    ok(False, "load_plugin with newline should raise")
+except ValueError:
+    ok(True, "newline plugin name")
+code, out = cli("check", good, "--plugin", "ihg_voucher\n")
+ok(code == 3 and "invalid plugin name" in out, (code, out))
+nl = write_bill("nl.json", dict(chantilly, plugins=["ihg_voucher\n"]))
+code, out = cli("check", nl)
+ok(code == 3 and "invalid plugin name" in out, (code, out))
+
+# D3: 1e9000 + 1e-9000 against total 1e9000 is a misalignment, not PASS
+huge, tiny = Decimal("1E+9000"), Decimal("1E-9000")
+ctx, e = reconcile({"total": huge,
+                    "items": [{"name": "x", "amount": huge},
+                              {"name": "y", "amount": tiny}]})
+ok(e and not ctx["aligned"], "1e9000+1e-9000 must not align with 1e9000")
+with localcontext() as _c:
+    _c.prec = 20050
+    huge_plus_tiny = huge + tiny
+ctx, e = reconcile({"total": huge_plus_tiny,
+                    "items": [{"name": "x", "amount": huge},
+                              {"name": "y", "amount": tiny}]})
+ok(not e and ctx["aligned"], "exact huge+tiny total must align")
+
+# D6: ratio display is exact -- 5.49996 rounds down and must not print 5.5000
+lines, e, code = plugin(Decimal("109.9992"), {"voucher_value_local": 20})
+ok(any("use: 5" in l for l in lines), lines)
+ok(any("= 5.49996" in l for l in lines), lines)
+ok(not any("5.5000" in l for l in lines), lines)
+# Non-terminating ratio prints the exact fraction
+ctx, _ = reconcile(chantilly)
+lines, e, code = ihg_voucher.run(chantilly, ctx, {"voucher_value_local": 17.45})
+ok(any("2200/349" in l for l in lines), lines)
+
 print(f"{passed} tests passed")

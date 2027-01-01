@@ -20,15 +20,24 @@ fraction <0.5 down, 0.5-0.8 user choice (exit 2), >0.8 up.
 
 Voucher value and exchange rate must be positive numbers; a dining
 category that does not exist on the bill is an error, never silently 0.
+Categories differing from the dining category only by case/whitespace
+(e.g. "dining" and "Dining" on one bill) are an error too -- counting
+only the exact-spelling part would silently undercount vouchers.
+Unknown config keys are errors, never silently ignored: a misspelled
+"payble" must not skip the payable cross-check and still PASS.
+The payable cross-check is exact (no rounding to cents), like the core.
 Rounding up can make the deduction exceed the dining total: that is not
 capped (rule undecided) but the deduction amount is always printed.
 """
 import math
-from decimal import Decimal, ROUND_HALF_UP, localcontext
+from decimal import Decimal, localcontext
+from fractions import Fraction
 
 NAME = "ihg_voucher"
-CENT = Decimal("0.01")
 VOUCHER_USD = Decimal("20")
+KNOWN_CONFIG_KEYS = {"dining_category", "payable", "expected_vouchers",
+                     "voucher_value_local", "ambassador"}
+KNOWN_AMBASSADOR_KEYS = {"intercontinental", "credit_shown", "usd_rate"}
 
 
 def _number(value, field, errors, positive=False):
@@ -55,12 +64,6 @@ def _number(value, field, errors, positive=False):
     return dec
 
 
-def money(x):
-    with localcontext() as ctx:
-        ctx.prec = max(50, (x.adjusted() + 10) if x else 50)
-        return x.quantize(CENT, rounding=ROUND_HALF_UP)
-
-
 def fmt(x):
     if x == 0:
         return "0.00"
@@ -77,28 +80,75 @@ def esc(s):
     return s if isinstance(s, str) and s.isprintable() else repr(s)
 
 
-def run(bill, context, config):
+def _unknown_key_errors(config, known, prefix=""):
+    return [f"unknown config key {prefix + str(k)!r} (known: "
+            f"{', '.join(sorted(known))}) -- check spelling, "
+            f"refusing to ignore it"
+            for k in config if k not in known]
+
+
+def _ratio_display(ratio):
+    """Exact ratio for display; never a rounded decimal that appears to
+    cross a rounding-band threshold (5.49996 must not print as 5.5000
+    while rounding down). Terminating decimals print exactly; others
+    print the exact fraction with an approximation."""
+    den, twos, fives = ratio.denominator, 0, 0
+    while den % 2 == 0:
+        den //= 2
+        twos += 1
+    while den % 5 == 0:
+        den //= 5
+        fives += 1
+    if den == 1:
+        digits = max(twos, fives)
+        with localcontext() as ctx:
+            ctx.prec = len(str(abs(ratio.numerator))) + digits + 10
+            return fmt(Decimal(ratio.numerator) / Decimal(ratio.denominator))
     with localcontext() as ctx:
-        ctx.prec = 10050
+        ctx.prec = 30
+        approx = Decimal(ratio.numerator) / Decimal(ratio.denominator)
+    return f"{ratio} (approx {approx:.6f})"
+
+
+def run(bill, context, config):
+    # Same span argument as the core: exact arithmetic over the accepted
+    # number range can need 18001 significant digits.
+    with localcontext() as ctx:
+        ctx.prec = 20050
         return _run(bill, context, config)
 
 
 def _run(bill, context, config):
     lines, errors = [], []
     cur = esc(context["currency"])
+    if not isinstance(config, dict):
+        return lines, [f"config is not an object: {config!r}"], None
+    errors.extend(_unknown_key_errors(config, KNOWN_CONFIG_KEYS))
     cat = config.get("dining_category", "dining")
     if not isinstance(cat, str):
-        return lines, [f"dining_category is not a string: {cat!r}"], None
+        errors.append(f"dining_category is not a string: {cat!r}")
+        return lines, errors, None
+    variants = sorted(c for c in context["category_totals"]
+                      if c != cat
+                      and c.strip().casefold() == cat.strip().casefold())
+    if variants:
+        errors.append(f"categories {variants!r} differ from dining_category "
+                      f"{cat!r} only by case/whitespace -- unify the "
+                      f"spelling, refusing to count only part of dining")
     if cat not in context["category_totals"]:
         present = ", ".join(sorted(esc(c) for c in context["category_totals"]))
-        return lines, [f"dining_category {cat!r} not on this bill "
-                       f"(categories present: {present}) -- check for a "
-                       f"case/spelling mismatch, refusing to assume 0"], None
+        errors.append(f"dining_category {cat!r} not on this bill "
+                      f"(categories present: {present}) -- check for a "
+                      f"case/spelling mismatch, refusing to assume 0")
+        return lines, errors, None
     dining = context["category_totals"][cat]
 
     amb = config.get("ambassador") or {}
     if not isinstance(amb, dict):
-        return lines, [f"ambassador config is not an object: {amb!r}"], None
+        errors.append(f"ambassador config is not an object: {amb!r}")
+        return lines, errors, None
+    errors.extend(_unknown_key_errors(amb, KNOWN_AMBASSADOR_KEYS,
+                                      prefix="ambassador."))
     for flag in ("intercontinental", "credit_shown"):
         if flag in amb and not isinstance(amb[flag], bool):
             errors.append(f"ambassador.{flag} is not a boolean: {amb[flag]!r}")
@@ -147,12 +197,17 @@ def _run(bill, context, config):
     if dining_after <= 0:
         vouchers, choice = 0, None
     else:
-        ratio = dining_after / voucher_local
-        lines.append(f"Ratio: {fmt(dining_after)} / {fmt(voucher_local)} = {ratio:.4f}")
-        whole, frac = int(ratio), ratio - int(ratio)
-        if frac < Decimal("0.5"):
+        # Exact rational band decision: a rounded Decimal ratio could
+        # cross the 0.5/0.8 thresholds, and its rounded display did
+        # (5.49996 printed as 5.5000 while rounding down).
+        ratio = Fraction(dining_after) / Fraction(voucher_local)
+        lines.append(f"Ratio: {fmt(dining_after)} / {fmt(voucher_local)} "
+                     f"= {_ratio_display(ratio)}")
+        whole = ratio.numerator // ratio.denominator
+        frac = ratio - whole
+        if frac < Fraction(1, 2):
             vouchers, choice = whole, None
-        elif frac > Decimal("0.8"):
+        elif frac > Fraction(4, 5):
             vouchers, choice = whole + 1, None
         else:
             vouchers, choice = None, (whole, whole + 1)
@@ -174,10 +229,12 @@ def _run(bill, context, config):
     if expected_vouchers is not None and expected_vouchers != vouchers:
         errors.append(f"computed vouchers {vouchers} != expected {expected_vouchers}")
     if payable is not None:
-        expected = money(context["total"] - deduction)
+        # Exact, like the core alignment: rounding to cents here let a
+        # 3-decimal-currency payable off by 0.004 PASS.
+        expected = context["total"] - deduction
         lines.append(f"Payable check: computed {fmt(expected)} {cur}, "
-                     f"bill {fmt(money(payable))} {cur}")
-        if expected != money(payable):
+                     f"bill {fmt(payable)} {cur}")
+        if expected != payable:
             errors.append(f"payable mismatch: total - {vouchers} vouchers = "
-                          f"{fmt(expected)}, bill says {fmt(money(payable))}")
+                          f"{fmt(expected)}, bill says {fmt(payable)}")
     return lines, errors, None

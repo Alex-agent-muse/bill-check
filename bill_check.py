@@ -21,7 +21,9 @@ bill.json:
   "currency": "EUR",
   "total": 597.80,
   "tip": 0,                        // optional global tip
-  "tip_category": "dining",        // category the global tip counts toward
+  "tip_category": "dining",        // required when tip is non-zero: the
+                                   // category the global tip counts toward
+                                   // (never silently assumed to be "other")
   "items": [
     {"name": "Room", "amount": 419.55, "category": "other"},
     {"name": "Dinner", "amount": 110.00, "category": "dining", "tip": 5}
@@ -58,7 +60,10 @@ import sys
 from decimal import Decimal, ROUND_HALF_UP, localcontext
 
 CENT = Decimal("0.01")
-PLUGIN_NAME_RE = re.compile(r"^[A-Za-z0-9_]+$")
+# Used with fullmatch() everywhere: a "$" anchor would let a trailing
+# newline through ("ihg_voucher\n"), which then failed later as a
+# misleading "plugin not found" instead of an invalid-name error.
+PLUGIN_NAME_RE = re.compile(r"[A-Za-z0-9_]+")
 
 
 def to_decimal(value, field, errors):
@@ -118,9 +123,13 @@ def reconcile(bill):
     misalignment context is returned with errors non-empty (exit 1).
     Arithmetic runs at high precision so huge amounts stay exact
     (Decimal's default 28 digits would round 1e400 + 1 back to 1e400).
+    Accepted numbers span adjusted() <= 9000 down to exponent >= -9000,
+    so an exact sum can need 18001 significant digits (1e9000 + 1e-9000);
+    precision must exceed that span or the small term rounds away and a
+    wrong total PASSes.
     """
     with localcontext() as ctx:
-        ctx.prec = 10050
+        ctx.prec = 20050
         return _reconcile(bill)
 
 
@@ -166,9 +175,17 @@ def _reconcile(bill):
         category_totals[cat] = category_totals.get(cat, Decimal("0")) + amt + tip
         lines.append((name, cat, amt, tip))
     global_tip = to_decimal(bill.get("tip", 0), "tip", errors)
-    tip_category = bill.get("tip_category", "other")
-    if not isinstance(tip_category, str):
+    tip_category = bill.get("tip_category")
+    if tip_category is not None and not isinstance(tip_category, str):
         errors.append(f"tip_category is not a string: {tip_category!r}")
+    if global_tip:
+        # A non-zero global tip must say which category it counts toward.
+        # Defaulting to "other" silently undercounts e.g. dining vouchers.
+        if tip_category is None:
+            errors.append("tip_category is required when tip is non-zero "
+                          "(refusing to assume 'other')")
+        elif isinstance(tip_category, str) and not tip_category.strip():
+            errors.append(f"tip_category must not be blank: {tip_category!r}")
     if errors:
         return None, errors
     if global_tip:
@@ -193,7 +210,7 @@ def _reconcile(bill):
 def load_plugin(name):
     """Load plugins/<name>.py. Raises ValueError on an invalid name so a
     bill JSON can never execute an arbitrary .py via path traversal."""
-    if not isinstance(name, str) or not PLUGIN_NAME_RE.match(name):
+    if not isinstance(name, str) or not PLUGIN_NAME_RE.fullmatch(name):
         raise ValueError(f"invalid plugin name: {name!r} "
                          f"(only letters, digits and underscore allowed)")
     dirs = []
@@ -242,7 +259,7 @@ def main(argv):
         return 3
     path = paths[0]
     for name in plugin_names:
-        if not PLUGIN_NAME_RE.match(name):
+        if not PLUGIN_NAME_RE.fullmatch(name):
             print(f"FAIL: invalid plugin name: {name!r} "
                   f"(only letters, digits and underscore allowed)")
             return 3
@@ -278,7 +295,7 @@ def main(argv):
         print(f"FAIL: plugins must be a list of plugin names: {names!r}")
         return 3
     for name in names:
-        if not PLUGIN_NAME_RE.match(name):
+        if not PLUGIN_NAME_RE.fullmatch(name):
             print(f"FAIL: invalid plugin name: {name!r} "
                   f"(only letters, digits and underscore allowed)")
             return 3

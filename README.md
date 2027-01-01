@@ -41,8 +41,12 @@ Exactly one bill path is accepted — extra paths or unknown options exit
 `Decimal`, never float): strings like `"1,234.50"`, `null`, booleans,
 `NaN` and `Infinity` are input errors naming the field. Alignment is
 exact, with no rounding to cents, so 3-decimal currencies reconcile
-correctly. Plugin names must match `[A-Za-z0-9_]+`; a bill JSON can
-never point at an arbitrary `.py` file.
+correctly — and arithmetic precision covers the full accepted number
+range, so `1e9000 + 1e-9000` does not round back to `1e9000`. A
+non-zero global `tip` requires an explicit `tip_category`; it is never
+silently assumed to be `"other"`. Plugin names must match
+`[A-Za-z0-9_]+` in full (a trailing newline is invalid, exit `3`); a
+bill JSON can never point at an arbitrary `.py` file.
 
 ## Writing a plugin
 
@@ -53,7 +57,8 @@ Drop `plugins/<name>.py` next to `bill_check.py` (or in
 NAME = "my_plugin"
 def run(bill, context, config):
     """Return (lines, errors, exit_code).
-    context: {currency, total, items_sum, aligned, category_totals, items}
+    context: {currency, total, items_sum, diff, aligned, category_totals,
+              items, global_tip}
     (Decimal values). Non-empty errors => FAIL; exit_code e.g. 2 = ask user.
     """
     return ["hello"], [], None
@@ -68,9 +73,15 @@ cross-checks, and `ambassador: {intercontinental, credit_shown}` — an
 InterContinental bill with no ambassador credit shown deducts the
 US$20-equivalent credit from dining first (with a reminder to have the
 hotel apply it). Rounding: fraction <0.5 down, 0.5–0.8 ask the user
-(exit 2), >0.8 up. Voucher value and exchange rate must be positive;
-a `dining_category` that is not on the bill is an error, never silently
-0. Rounding up can make the deduction exceed the dining total — that is
+(exit 2), >0.8 up — decided on the exact ratio, which is also what is
+printed (`5.49996` never displays as `5.5000`). Voucher value and
+exchange rate must be positive; a `dining_category` that is not on the
+bill is an error, never silently 0, and categories differing from it
+only by case/whitespace (`dining` + `Dining`) are an error rather than
+a partial count. Unknown config keys (e.g. a misspelled `payble`) are
+errors, never silently ignored, and the `payable` cross-check is exact
+with no rounding to cents. Rounding up can make the deduction exceed
+the dining total — that is
 not capped (no rule decided), but the deduction amount is always
 printed and the excess is called out.
 
