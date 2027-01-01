@@ -33,8 +33,16 @@ bill-check check bill.json [--plugin NAME ...]
 }
 ```
 
-Exit codes: `0` reconciled, `1` mismatch/FAIL, `2` a plugin needs a user
-choice, `3` usage/IO error.
+Exit codes: `0` reconciled, `1` mismatch/FAIL (including plugin not found
+or crashed), `2` a plugin needs a user choice, `3` usage/input/IO error.
+
+Exactly one bill path is accepted — extra paths or unknown options exit
+`3`, never silently ignored. Amounts must be JSON numbers (parsed as
+`Decimal`, never float): strings like `"1,234.50"`, `null`, booleans,
+`NaN` and `Infinity` are input errors naming the field. Alignment is
+exact, with no rounding to cents, so 3-decimal currencies reconcile
+correctly. Plugin names must match `[A-Za-z0-9_]+`; a bill JSON can
+never point at an arbitrary `.py` file.
 
 ## Writing a plugin
 
@@ -60,7 +68,11 @@ cross-checks, and `ambassador: {intercontinental, credit_shown}` — an
 InterContinental bill with no ambassador credit shown deducts the
 US$20-equivalent credit from dining first (with a reminder to have the
 hotel apply it). Rounding: fraction <0.5 down, 0.5–0.8 ask the user
-(exit 2), >0.8 up.
+(exit 2), >0.8 up. Voucher value and exchange rate must be positive;
+a `dining_category` that is not on the bill is an error, never silently
+0. Rounding up can make the deduction exceed the dining total — that is
+not capped (no rule decided), but the deduction amount is always
+printed and the excess is called out.
 
 ## Tests
 

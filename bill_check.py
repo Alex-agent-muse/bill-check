@@ -12,6 +12,10 @@ as reconciled, and never do bill arithmetic by impression.
 Usage:
   bill-check check bill.json [--plugin NAME ...]
 
+Exactly one bill path is accepted; extra paths or unknown options are a
+usage error (exit 3), never silently ignored. Plugin names must match
+[A-Za-z0-9_]+ -- a bill JSON can never point at an arbitrary .py file.
+
 bill.json:
 {
   "currency": "EUR",
@@ -26,6 +30,11 @@ bill.json:
   "plugin_config": {"ihg_voucher": { ... plugin-specific ... }}
 }
 
+All amounts are parsed as Decimal (never float) and must be JSON numbers:
+strings, null, booleans, NaN and Infinity are input errors (exit 3).
+Alignment is exact: the itemised sum must equal the total to the last
+digit given (no rounding to cents, so 3-decimal currencies work too).
+
 Plugin interface (low coupling): a plugin is a Python module in the
 plugins/ directory next to this script (or $BILL_CHECK_PLUGIN_DIR) with:
 
@@ -36,67 +45,157 @@ plugins/ directory next to this script (or $BILL_CHECK_PLUGIN_DIR) with:
       exit_code: None, or e.g. 2 when a user choice is needed.
       context: {currency, total, items_sum, aligned, category_totals,
                 items} with Decimal values.'''
+
+Exit codes: 0 reconciled, 1 mismatch/FAIL (incl. plugin not found or
+crashed), 2 a plugin needs a user choice, 3 usage/input/IO error.
 """
 import importlib.util
 import json
+import math
 import os
+import re
 import sys
-from decimal import Decimal, ROUND_HALF_UP
+from decimal import Decimal, ROUND_HALF_UP, localcontext
 
 CENT = Decimal("0.01")
+PLUGIN_NAME_RE = re.compile(r"^[A-Za-z0-9_]+$")
 
 
-def D(x):
-    return Decimal(str(x))
+def to_decimal(value, field, errors):
+    """Strict number -> Decimal, or None with an error appended.
+
+    Accepts int / float / Decimal (JSON numbers arrive as int or Decimal).
+    Rejects bool, str, None, NaN and Infinity -- a transcribed bill with
+    "1,234.50" or null must fail loudly, not be guessed at.
+    """
+    if isinstance(value, bool) or not isinstance(value, (int, float, Decimal)):
+        errors.append(f"{field} is not a number: {value!r}")
+        return None
+    if isinstance(value, float):
+        if not math.isfinite(value):
+            errors.append(f"{field} is not a finite number: {value!r}")
+            return None
+        return Decimal(str(value))
+    dec = value if isinstance(value, Decimal) else Decimal(value)
+    if not dec.is_finite():
+        errors.append(f"{field} is not a finite number: {value!r}")
+        return None
+    if dec and (dec.adjusted() > 9000 or dec.as_tuple().exponent < -9000):
+        errors.append(f"{field} is out of range: {value!r}")
+        return None
+    return dec
 
 
 def money(x):
-    return x.quantize(CENT, rounding=ROUND_HALF_UP)
+    """Round to cents for display; safe for very large magnitudes."""
+    with localcontext() as ctx:
+        ctx.prec = max(50, (x.adjusted() + 10) if x else 50)
+        return x.quantize(CENT, rounding=ROUND_HALF_UP)
+
+
+def fmt(x):
+    """Exact decimal for display: at least 2 decimals, never rounded."""
+    if x == 0:
+        return "0.00"
+    with localcontext() as ctx:
+        ctx.prec = max(50, len(x.as_tuple().digits) + 10)
+        s = format(x.normalize(), "f")
+    if "." not in s:
+        return s + ".00"
+    whole, frac = s.split(".")
+    return whole + "." + frac.ljust(2, "0")
+
+
+def esc(s):
+    """Escape control characters so a name cannot forge an output line."""
+    return s if s.isprintable() else repr(s)
 
 
 def reconcile(bill):
-    """Generic core. Returns (context, errors)."""
+    """Generic core. Returns (context, errors).
+
+    context is None on input-format errors (caller exits 3); on a plain
+    misalignment context is returned with errors non-empty (exit 1).
+    Arithmetic runs at high precision so huge amounts stay exact
+    (Decimal's default 28 digits would round 1e400 + 1 back to 1e400).
+    """
+    with localcontext() as ctx:
+        ctx.prec = 10050
+        return _reconcile(bill)
+
+
+def _reconcile(bill):
     errors = []
+    if not isinstance(bill, dict):
+        return None, [f"bill must be a JSON object, got {type(bill).__name__}"]
+    currency = bill.get("currency", "")
+    if not isinstance(currency, str):
+        errors.append(f"currency is not a string: {currency!r}")
     items = bill.get("items")
     if not isinstance(items, list) or not items:
-        return None, ["items must be a non-empty list"]
+        errors.append("items must be a non-empty list")
+        items = []
     if "total" not in bill:
-        return None, ["total is required"]
-    total = D(bill["total"])
+        errors.append("total is required")
+        total = None
+    else:
+        total = to_decimal(bill["total"], "total", errors)
     lines = []
     items_sum = Decimal("0")
     category_totals = {}
     for i, it in enumerate(items):
-        if not isinstance(it, dict) or "name" not in it or "amount" not in it:
-            errors.append(f"items[{i}] needs name and amount")
+        if not isinstance(it, dict):
+            errors.append(f"items[{i}] is not an object: {it!r}")
             continue
-        amt, tip = D(it["amount"]), D(it.get("tip", 0))
+        name = it.get("name")
+        if not isinstance(name, str):
+            errors.append(f"items[{i}].name is not a string: {name!r}")
         cat = it.get("category", "other")
+        if not isinstance(cat, str):
+            errors.append(f"items[{i}].category is not a string: {cat!r}")
+        if "amount" not in it:
+            errors.append(f"items[{i}].amount is required")
+            amt = None
+        else:
+            amt = to_decimal(it["amount"], f"items[{i}].amount", errors)
+        tip = to_decimal(it.get("tip", 0), f"items[{i}].tip", errors)
+        if amt is None or tip is None or not isinstance(name, str) \
+                or not isinstance(cat, str):
+            continue
         items_sum += amt + tip
         category_totals[cat] = category_totals.get(cat, Decimal("0")) + amt + tip
-        lines.append((it["name"], cat, amt, tip))
-    global_tip = D(bill.get("tip", 0))
-    if global_tip:
-        cat = bill.get("tip_category", "other")
-        items_sum += global_tip
-        category_totals[cat] = category_totals.get(cat, Decimal("0")) + global_tip
+        lines.append((name, cat, amt, tip))
+    global_tip = to_decimal(bill.get("tip", 0), "tip", errors)
+    tip_category = bill.get("tip_category", "other")
+    if not isinstance(tip_category, str):
+        errors.append(f"tip_category is not a string: {tip_category!r}")
     if errors:
         return None, errors
-    diff = money(items_sum - total)
+    if global_tip:
+        items_sum += global_tip
+        category_totals[tip_category] = \
+            category_totals.get(tip_category, Decimal("0")) + global_tip
+    diff = items_sum - total
     aligned = diff == 0
     if not aligned:
-        errors.append(f"itemised sum {money(items_sum)} != bill total "
-                      f"{money(total)} (diff {diff:+}) -- DO NOT report as reconciled")
+        errors.append(f"itemised sum {fmt(items_sum)} != bill total "
+                      f"{fmt(total)} (diff {fmt(diff) if diff < 0 else '+' + fmt(diff)})"
+                      f" -- DO NOT report as reconciled")
     context = {
-        "currency": bill.get("currency", ""), "total": money(total),
-        "items_sum": money(items_sum), "diff": diff, "aligned": aligned,
-        "category_totals": {k: money(v) for k, v in category_totals.items()},
+        "currency": currency, "total": total,
+        "items_sum": items_sum, "diff": diff, "aligned": aligned,
+        "category_totals": category_totals,
         "items": lines, "global_tip": global_tip,
     }
     return context, errors
 
 
 def load_plugin(name):
+    """Load plugins/<name>.py. Raises ValueError on an invalid name so a
+    bill JSON can never execute an arbitrary .py via path traversal."""
+    if not isinstance(name, str) or not PLUGIN_NAME_RE.match(name):
+        raise ValueError(f"invalid plugin name: {name!r} "
+                         f"(only letters, digits and underscore allowed)")
     dirs = []
     if os.environ.get("BILL_CHECK_PLUGIN_DIR"):
         dirs.append(os.environ["BILL_CHECK_PLUGIN_DIR"])
@@ -111,22 +210,46 @@ def load_plugin(name):
     return None
 
 
+def _reject_constant(value):
+    raise ValueError(f"invalid JSON constant: {value}")
+
+
 def main(argv):
-    if len(argv) < 3 or argv[1] != "check":
+    if len(argv) < 2 or argv[1] != "check":
         print(__doc__)
         return 3
     plugin_names = []
+    paths = []
     args = argv[2:]
-    path = None
     i = 0
     while i < len(args):
-        if args[i] == "--plugin" and i + 1 < len(args):
-            plugin_names.append(args[i + 1]); i += 2
+        arg = args[i]
+        if arg == "--plugin":
+            if i + 1 >= len(args):
+                print("FAIL: --plugin needs a plugin name")
+                return 3
+            plugin_names.append(args[i + 1])
+            i += 2
+        elif arg.startswith("-"):
+            print(f"FAIL: unknown option: {arg!r}")
+            return 3
         else:
-            path = args[i]; i += 1
+            paths.append(arg)
+            i += 1
+    if len(paths) != 1:
+        print(f"FAIL: expected exactly one bill JSON path, got {len(paths)}: "
+              f"{paths!r}")
+        return 3
+    path = paths[0]
+    for name in plugin_names:
+        if not PLUGIN_NAME_RE.match(name):
+            print(f"FAIL: invalid plugin name: {name!r} "
+                  f"(only letters, digits and underscore allowed)")
+            return 3
     try:
         with open(path, encoding="utf-8") as f:
-            bill = json.load(f)
+            bill = json.load(f, parse_float=Decimal,
+                             parse_constant=_reject_constant)
     except Exception as e:
         print(f"FAIL: cannot read bill JSON: {e}")
         return 3
@@ -134,24 +257,43 @@ def main(argv):
     if ctx is None:
         for e in errors:
             print(f"FAIL: {e}")
-        return 1
-    cur = ctx["currency"]
+        return 3
+    cur = esc(ctx["currency"])
     print("Items:")
     for name, cat, amt, tip in ctx["items"]:
-        extra = f" + tip {money(tip)}" if tip else ""
-        print(f"  [{cat}] {name}: {money(amt)}{extra} {cur}")
+        extra = f" + tip {fmt(tip)}" if tip else ""
+        print(f"  [{esc(cat)}] {esc(name)}: {fmt(amt)}{extra} {cur}")
     if ctx["global_tip"]:
-        print(f"  tip: {money(ctx['global_tip'])} {cur}")
-    print(f"Itemised sum: {ctx['items_sum']} {cur}")
-    print(f"Bill total:   {ctx['total']} {cur}  diff {ctx['diff']:+}")
+        print(f"  tip: {fmt(ctx['global_tip'])} {cur}")
+    print(f"Itemised sum: {fmt(ctx['items_sum'])} {cur}")
+    diff = ctx["diff"]
+    print(f"Bill total:   {fmt(ctx['total'])} {cur}  "
+          f"diff {fmt(diff) if diff < 0 else '+' + fmt(diff)}")
     for cat, tot in sorted(ctx["category_totals"].items()):
-        print(f"Category {cat}: {tot} {cur}")
+        print(f"Category {esc(cat)}: {fmt(tot)} {cur}")
 
-    exit_code = 0
     names = plugin_names or bill.get("plugins") or []
-    configs = bill.get("plugin_config") or {}
+    if not isinstance(names, list) or \
+            not all(isinstance(n, str) for n in names):
+        print(f"FAIL: plugins must be a list of plugin names: {names!r}")
+        return 3
     for name in names:
-        mod = load_plugin(name)
+        if not PLUGIN_NAME_RE.match(name):
+            print(f"FAIL: invalid plugin name: {name!r} "
+                  f"(only letters, digits and underscore allowed)")
+            return 3
+    configs = bill.get("plugin_config") or {}
+    if not isinstance(configs, dict) or \
+            not all(isinstance(v, dict) for v in configs.values()):
+        print("FAIL: plugin_config must be an object of per-plugin objects")
+        return 3
+    exit_code = 0
+    for name in names:
+        try:
+            mod = load_plugin(name)
+        except Exception as e:
+            errors.append(f"plugin {name} failed to load: {e}")
+            continue
         if mod is None:
             errors.append(f"plugin not found: {name}")
             continue
