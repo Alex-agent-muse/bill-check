@@ -36,6 +36,14 @@ All amounts are parsed as Decimal (never float) and must be JSON numbers:
 strings, null, booleans, NaN and Infinity are input errors (exit 3).
 Alignment is exact: the itemised sum must equal the total to the last
 digit given (no rounding to cents, so 3-decimal currencies work too).
+Unknown keys are input errors (exit 3), at the top level and inside
+items: a misspelled "plugin" or "catagory" must never be silently
+ignored while the bill PASSes. A tip_category that is not a category
+on the bill but is a near-miss spelling of one (e.g. "dinning" beside
+"dining") is likewise an error; a genuinely distinct custom category
+(e.g. "service_charge") is allowed and creates its own category total.
+plugin_config entries must belong to a requested plugin -- config for
+a plugin that is not run is refused, not ignored.
 
 Plugin interface (low coupling): a plugin is a Python module in the
 plugins/ directory next to this script (or $BILL_CHECK_PLUGIN_DIR) with:
@@ -51,6 +59,7 @@ plugins/ directory next to this script (or $BILL_CHECK_PLUGIN_DIR) with:
 Exit codes: 0 reconciled, 1 mismatch/FAIL (incl. plugin not found or
 crashed), 2 a plugin needs a user choice, 3 usage/input/IO error.
 """
+import difflib
 import importlib.util
 import json
 import math
@@ -64,6 +73,65 @@ CENT = Decimal("0.01")
 # newline through ("ihg_voucher\n"), which then failed later as a
 # misleading "plugin not found" instead of an invalid-name error.
 PLUGIN_NAME_RE = re.compile(r"[A-Za-z0-9_]+")
+KNOWN_BILL_KEYS = {"currency", "total", "tip", "tip_category", "items",
+                   "plugins", "plugin_config"}
+KNOWN_ITEM_KEYS = {"name", "amount", "category", "tip"}
+
+
+def _unknown_key_errors(obj, known, where):
+    """Unknown keys are errors, never ignored: "plugin" for "plugins"
+    would otherwise skip the plugin and PASS, "catagory" would silently
+    file the item under "other" and undercount its real category."""
+    errors = []
+    for k in obj:
+        if k in known:
+            continue
+        hint = ""
+        if isinstance(k, str):
+            close = difflib.get_close_matches(k, sorted(known), n=1,
+                                              cutoff=0.6)
+            if close:
+                hint = f" -- did you mean {close[0]!r}?"
+        errors.append(f"{where} has unknown key {k!r} "
+                      f"(known: {', '.join(sorted(known))}){hint} "
+                      f"refusing to ignore it")
+    return errors
+
+
+def _edit_distance(a, b, cap=2):
+    """Levenshtein distance, early-capped above `cap` (returns cap+1)."""
+    if abs(len(a) - len(b)) > cap:
+        return cap + 1
+    prev = list(range(len(b) + 1))
+    for i, ca in enumerate(a, 1):
+        cur = [i]
+        for j, cb in enumerate(b, 1):
+            cur.append(min(prev[j] + 1, cur[j - 1] + 1,
+                           prev[j - 1] + (ca != cb)))
+        if min(cur) > cap:
+            return cap + 1
+        prev = cur
+    return prev[-1]
+
+
+def _similar_category(a, b):
+    """True if a looks like a misspelling of b rather than a distinct
+    category: equal ignoring case/whitespace, or edit distance 1, or
+    distance 2 for longer names (transpositions like "dinnig").
+    Distinct custom categories far from every existing one ("spa",
+    "service_charge") are not similar and stay allowed; a genuinely
+    distinct category that is this close to another ("diving" beside
+    "dining") must be renamed -- silently splitting a category total
+    undercounts money, which is the worse failure for this tool."""
+    na, nb = a.strip().casefold(), b.strip().casefold()
+    if na == nb:
+        return True
+    if not na or not nb:
+        return False
+    if min(len(na), len(nb)) < 4 and na[0] != nb[0]:
+        return False  # short distinct names: "tea" vs "sea", "bar"/"car"
+    dist = _edit_distance(na, nb)
+    return dist <= 1 or (dist == 2 and max(len(na), len(nb)) >= 6)
 
 
 def to_decimal(value, field, errors):
@@ -99,11 +167,15 @@ def money(x):
 
 
 def fmt(x):
-    """Exact decimal for display: at least 2 decimals, never rounded."""
+    """Exact decimal for display: at least 2 decimals, never rounded.
+    Extreme magnitudes use exact scientific notation (1E+9000) instead
+    of expanding to thousands of digits."""
     if x == 0:
         return "0.00"
     with localcontext() as ctx:
         ctx.prec = max(50, len(x.as_tuple().digits) + 10)
+        if x.adjusted() > 50 or x.adjusted() < -50:
+            return format(x.normalize(), "E")
         s = format(x.normalize(), "f")
     if "." not in s:
         return s + ".00"
@@ -137,6 +209,33 @@ def _reconcile(bill):
     errors = []
     if not isinstance(bill, dict):
         return None, [f"bill must be a JSON object, got {type(bill).__name__}"]
+    errors.extend(_unknown_key_errors(bill, KNOWN_BILL_KEYS, "bill"))
+    if "plugins" in bill:
+        plugins = bill["plugins"]
+        if not isinstance(plugins, list) or \
+                not all(isinstance(n, str) for n in plugins):
+            errors.append(f"plugins must be a list of plugin names: "
+                          f"{plugins!r}")
+        else:
+            for n in plugins:
+                if not PLUGIN_NAME_RE.fullmatch(n):
+                    errors.append(f"invalid plugin name: {n!r} (only "
+                                  f"letters, digits and underscore allowed)")
+            if len(set(plugins)) != len(plugins):
+                errors.append(f"plugins contains duplicates: {plugins!r}")
+    if "plugin_config" in bill:
+        configs = bill["plugin_config"]
+        if not isinstance(configs, dict) or \
+                not all(isinstance(v, dict) for v in configs.values()):
+            errors.append("plugin_config must be an object of "
+                          "per-plugin objects")
+        else:
+            for n in configs:
+                if not isinstance(n, str) or \
+                        not PLUGIN_NAME_RE.fullmatch(n):
+                    errors.append(f"invalid plugin name in plugin_config: "
+                                  f"{n!r} (only letters, digits and "
+                                  f"underscore allowed)")
     currency = bill.get("currency", "")
     if not isinstance(currency, str):
         errors.append(f"currency is not a string: {currency!r}")
@@ -152,16 +251,23 @@ def _reconcile(bill):
     lines = []
     items_sum = Decimal("0")
     category_totals = {}
+    item_categories = set()
     for i, it in enumerate(items):
         if not isinstance(it, dict):
             errors.append(f"items[{i}] is not an object: {it!r}")
             continue
+        errors.extend(_unknown_key_errors(it, KNOWN_ITEM_KEYS,
+                                          f"items[{i}]"))
         name = it.get("name")
         if not isinstance(name, str):
             errors.append(f"items[{i}].name is not a string: {name!r}")
         cat = it.get("category", "other")
         if not isinstance(cat, str):
             errors.append(f"items[{i}].category is not a string: {cat!r}")
+        elif not cat.strip():
+            errors.append(f"items[{i}].category must not be blank: {cat!r}")
+        else:
+            item_categories.add(cat)
         if "amount" not in it:
             errors.append(f"items[{i}].amount is required")
             amt = None
@@ -169,7 +275,7 @@ def _reconcile(bill):
             amt = to_decimal(it["amount"], f"items[{i}].amount", errors)
         tip = to_decimal(it.get("tip", 0), f"items[{i}].tip", errors)
         if amt is None or tip is None or not isinstance(name, str) \
-                or not isinstance(cat, str):
+                or not isinstance(cat, str) or not cat.strip():
             continue
         items_sum += amt + tip
         category_totals[cat] = category_totals.get(cat, Decimal("0")) + amt + tip
@@ -178,14 +284,30 @@ def _reconcile(bill):
     tip_category = bill.get("tip_category")
     if tip_category is not None and not isinstance(tip_category, str):
         errors.append(f"tip_category is not a string: {tip_category!r}")
-    if global_tip:
+    if global_tip and tip_category is None:
         # A non-zero global tip must say which category it counts toward.
         # Defaulting to "other" silently undercounts e.g. dining vouchers.
-        if tip_category is None:
-            errors.append("tip_category is required when tip is non-zero "
-                          "(refusing to assume 'other')")
-        elif isinstance(tip_category, str) and not tip_category.strip():
+        errors.append("tip_category is required when tip is non-zero "
+                      "(refusing to assume 'other')")
+    if isinstance(tip_category, str):
+        # Validated even when tip is zero: a dormant misspelling must
+        # not become live the day a tip is added.
+        if not tip_category.strip():
             errors.append(f"tip_category must not be blank: {tip_category!r}")
+        elif tip_category not in item_categories:
+            # A near-miss of an existing category ("dinning" beside
+            # "dining") would create a separate category and silently
+            # keep the tip out of the intended total. A distinct custom
+            # category far from all existing ones is allowed.
+            similar = sorted(c for c in item_categories
+                             if _similar_category(tip_category, c))
+            if similar:
+                errors.append(
+                    f"tip_category {tip_category!r} is not a category on "
+                    f"this bill but is similar to {similar!r} -- check "
+                    f"spelling, refusing to create a separate category "
+                    f"for the tip (if it is a genuinely distinct "
+                    f"category, rename it to something less similar)")
     if errors:
         return None, errors
     if global_tip:
@@ -263,6 +385,9 @@ def main(argv):
             print(f"FAIL: invalid plugin name: {name!r} "
                   f"(only letters, digits and underscore allowed)")
             return 3
+    if len(set(plugin_names)) != len(plugin_names):
+        print(f"FAIL: duplicate --plugin names: {plugin_names!r}")
+        return 3
     try:
         with open(path, encoding="utf-8") as f:
             bill = json.load(f, parse_float=Decimal,
@@ -274,6 +399,20 @@ def main(argv):
     if ctx is None:
         for e in errors:
             print(f"FAIL: {e}")
+        return 3
+    # plugins/plugin_config structure was validated in reconcile();
+    # here only the CLI-vs-bill selection remains. Config for a plugin
+    # that is not run (e.g. a misspelled "ihg_voucherr") is refused,
+    # never silently ignored.
+    names = plugin_names or bill.get("plugins") or []
+    configs = bill.get("plugin_config") or {}
+    stray = sorted(set(configs) - set(names))
+    if stray:
+        for n in stray:
+            close = difflib.get_close_matches(n, names, n=1, cutoff=0.6)
+            hint = f" -- did you mean {close[0]!r}?" if close else ""
+            print(f"FAIL: plugin_config has config for {n!r}, which is "
+                  f"not a requested plugin{hint} refusing to ignore it")
         return 3
     cur = esc(ctx["currency"])
     print("Items:")
@@ -289,21 +428,6 @@ def main(argv):
     for cat, tot in sorted(ctx["category_totals"].items()):
         print(f"Category {esc(cat)}: {fmt(tot)} {cur}")
 
-    names = plugin_names or bill.get("plugins") or []
-    if not isinstance(names, list) or \
-            not all(isinstance(n, str) for n in names):
-        print(f"FAIL: plugins must be a list of plugin names: {names!r}")
-        return 3
-    for name in names:
-        if not PLUGIN_NAME_RE.fullmatch(name):
-            print(f"FAIL: invalid plugin name: {name!r} "
-                  f"(only letters, digits and underscore allowed)")
-            return 3
-    configs = bill.get("plugin_config") or {}
-    if not isinstance(configs, dict) or \
-            not all(isinstance(v, dict) for v in configs.values()):
-        print("FAIL: plugin_config must be an object of per-plugin objects")
-        return 3
     exit_code = 0
     for name in names:
         try:
@@ -317,7 +441,8 @@ def main(argv):
         try:
             lines, perrors, pcode = mod.run(bill, ctx, configs.get(name) or {})
         except Exception as e:
-            errors.append(f"plugin {name} crashed: {e}")
+            errors.append(f"plugin {name} crashed: "
+                          f"{type(e).__name__}: {e}")
             continue
         print(f"Plugin {name}:")
         for line in lines:

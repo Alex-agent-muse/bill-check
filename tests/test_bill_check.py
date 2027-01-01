@@ -274,12 +274,15 @@ lines, e, code = ihg_voucher.run(bill, ctx,
     {"dining_category": "Dining", "voucher_value_local": 20})
 ok(any("only by case/whitespace" in x for x in e), (lines, e))
 
-# D1b: global tip_category "Dining" beside "dining" items errors in plugin
+# D1b: global tip_category "Dining" beside "dining" items is now
+# rejected by the core itself (N4 similar-category check, stronger
+# than the old plugin-only error); the plugin split check above
+# still covers item categories.
 bill = {"currency": "USD", "total": 117, "tip": 17, "tip_category": "Dining",
         "items": [{"name": "D", "amount": 100, "category": "dining"}]}
-ctx, e = reconcile(bill); ok(not e, e)
-lines, e, code = ihg_voucher.run(bill, ctx, {"voucher_value_local": 20})
-ok(any("only by case/whitespace" in x for x in e), (lines, e))
+ctx, e = reconcile(bill)
+ok(ctx is None and any("tip_category 'Dining'" in x and "similar" in x
+                       for x in e), e)
 
 # D1c: non-zero global tip without tip_category is an input error (exit 3),
 # never silently "other"; zero tip needs no category
@@ -353,5 +356,166 @@ ok(not any("5.5000" in l for l in lines), lines)
 ctx, _ = reconcile(chantilly)
 lines, e, code = ihg_voucher.run(chantilly, ctx, {"voucher_value_local": 17.45})
 ok(any("2200/349" in l for l in lines), lines)
+
+# --- N-class defects (Call2Claude re-review) ---
+# N1: non-terminating ratio just below 5.5 must not print approx 5.500000
+lines, e, code = plugin(Decimal("16.499999983"), {"voucher_value_local": 3})
+ok(not e and any("use: 5" in l for l in lines), (lines, e))
+ok(any("approx 5.499999, truncated down" in l for l in lines), lines)
+ok(not any("5.500000" in l for l in lines), lines)
+# Just above 5.8: truncated approx reads 5.800000 but is labelled
+# truncated (exact > shown) and the decision is round-up, not choice
+lines, e, code = plugin(Decimal("17.4000004"), {"voucher_value_local": 3})
+ok(code is None and any("use: 6" in l for l in lines), (lines, e))
+ok(any("approx 5.800000, truncated down; exact value > shown" in l
+       for l in lines), lines)
+# Ordinary non-terminating ratio truncates, never rounds up
+lines, e, code = plugin(100, {"voucher_value_local": 30})
+ok(any("10/3 (approx 3.333333, truncated down" in l for l in lines), lines)
+
+# N2: misspelled top-level key ("plugin") errors, plugin not skipped+PASS
+ctx, e = reconcile({"total": 100, "plugin": ["ihg_voucher"],
+                    "items": [{"name": "D", "amount": 100,
+                               "category": "dining"}]})
+ok(ctx is None and any("unknown key 'plugin'" in x
+                       and "did you mean 'plugins'" in x for x in e), e)
+n2 = write_bill("n2.json", {
+    "currency": "USD", "total": 100,
+    "items": [{"name": "D", "amount": 100, "category": "dining"}],
+    "plugin": ["ihg_voucher"],
+    "plugin_config": {"ihg_voucher": {"voucher_value_local": 20}}})
+code, out = cli("check", n2)
+ok(code == 3 and "unknown key 'plugin'" in out and "PASS" not in out,
+   (code, out))
+# Any other unknown top-level key likewise; config for a plugin that
+# is not run (misspelled name, or no plugin requested) is refused
+ctx, e = reconcile({"total": 1, "currancy": "USD",
+                    "items": [{"name": "x", "amount": 1}]})
+ok(ctx is None and any("unknown key 'currancy'" in x for x in e), e)
+stray = write_bill("stray.json", {
+    "currency": "USD", "total": 100,
+    "items": [{"name": "D", "amount": 100, "category": "dining"}],
+    "plugins": ["ihg_voucher"],
+    "plugin_config": {"ihg_voucherr": {"voucher_value_local": 20}}})
+code, out = cli("check", stray)
+ok(code == 3 and "not a requested plugin" in out
+   and "did you mean 'ihg_voucher'" in out, (code, out))
+dormant = write_bill("dormant.json", {
+    "currency": "USD", "total": 100,
+    "items": [{"name": "D", "amount": 100, "category": "dining"}],
+    "plugin_config": {"ihg_voucher": {"voucher_value_local": 20}}})
+code, out = cli("check", dormant)
+ok(code == 3 and "not a requested plugin" in out, (code, out))
+ctx, e = reconcile({"total": 1, "plugins": ["ihg_voucher", "ihg_voucher"],
+                    "items": [{"name": "x", "amount": 1}]})
+ok(ctx is None and any("duplicates" in x for x in e), e)
+
+# N3: misspelled item key ("catagory") errors instead of filing as other
+ctx, e = reconcile({"total": 117, "items": [
+    {"name": "D", "amount": 100, "category": "dining"},
+    {"name": "D2", "amount": 17, "catagory": "dining"}]})
+ok(ctx is None and any("items[1] has unknown key 'catagory'" in x
+                       and "did you mean 'category'" in x for x in e), e)
+n3 = write_bill("n3.json", {
+    "currency": "USD", "total": 117,
+    "items": [{"name": "D", "amount": 100, "category": "dining"},
+              {"name": "D2", "amount": 17, "catagory": "dining"}],
+    "plugins": ["ihg_voucher"],
+    "plugin_config": {"ihg_voucher": {"voucher_value_local": 20}}})
+code, out = cli("check", n3)
+ok(code == 3 and "unknown key 'catagory'" in out and "PASS" not in out,
+   (code, out))
+ctx, e = reconcile({"total": 1, "items": [
+    {"name": "x", "ammount": 1, "amount": 1}]})
+ok(ctx is None and any("unknown key 'ammount'" in x
+                       and "did you mean 'amount'" in x for x in e), e)
+ctx, e = reconcile({"total": 1, "items": [
+    {"name": "x", "amount": 1, "category": "  "}]})
+ok(ctx is None and any("category must not be blank" in x for x in e), e)
+
+# N4: tip_category near-miss ("dinning", transposed "dinnig") errors;
+# a distinct custom category far from existing ones stays allowed
+for bad_cat in ("dinning", "dinnig", "diningg"):
+    ctx, e = reconcile({"total": 117, "tip": 17, "tip_category": bad_cat,
+                        "items": [{"name": "D", "amount": 100,
+                                   "category": "dining"}]})
+    ok(ctx is None and any("similar to ['dining']" in x for x in e),
+       (bad_cat, e))
+n4 = write_bill("n4.json", {
+    "currency": "USD", "total": 117, "tip": 17, "tip_category": "dinning",
+    "items": [{"name": "D", "amount": 100, "category": "dining"}],
+    "plugins": ["ihg_voucher"],
+    "plugin_config": {"ihg_voucher": {"voucher_value_local": 20}}})
+code, out = cli("check", n4)
+ok(code == 3 and "tip_category 'dinning'" in out and "PASS" not in out,
+   (code, out))
+# Distinct custom tip category: allowed, creates its own total
+ctx, e = reconcile({"total": 117, "tip": 17,
+                    "tip_category": "service_charge",
+                    "items": [{"name": "D", "amount": 100,
+                               "category": "dining"}]})
+ok(not e and ctx["category_totals"]["service_charge"] == Decimal("17"),
+   (ctx, e))
+# Tip-only custom category (no item in it) and short distinct names
+ctx, e = reconcile({"total": 117, "tip": 17, "tip_category": "spa",
+                    "items": [{"name": "D", "amount": 100,
+                               "category": "dining"}]})
+ok(not e and ctx["category_totals"]["spa"] == Decimal("17"), (ctx, e))
+ctx, e = reconcile({"total": 12, "tip": 2, "tip_category": "sea",
+                    "items": [{"name": "T", "amount": 10,
+                               "category": "tea"}]})
+ok(not e and ctx["category_totals"]["sea"] == Decimal("2"), (ctx, e))
+# Item category near-miss beside dining errors in the plugin, and a
+# lone near-miss category gets a spelling hint, not a silent 0
+bill = {"currency": "USD", "total": 117,
+        "items": [{"name": "D", "amount": 100, "category": "dining"},
+                  {"name": "D2", "amount": 17, "category": "dinning"}]}
+ctx, e = reconcile(bill); ok(not e, e)
+lines, e, code = ihg_voucher.run(bill, ctx, {"voucher_value_local": 20})
+ok(any("similar to dining_category" in x for x in e), (lines, e))
+ok(not any("Vouchers to use" in l for l in lines), lines)
+bill = {"currency": "USD", "total": 100,
+        "items": [{"name": "D", "amount": 100, "category": "dinning"}]}
+ctx, _ = reconcile(bill)
+lines, e, code = ihg_voucher.run(bill, ctx, {"voucher_value_local": 20})
+ok(any("not on this bill" in x and "similar" in x for x in e), (lines, e))
+
+# N5: dining 1e9000 is a friendly plugin error (exit 1), no crash,
+# no traceback, compact scientific-notation output; core alone still
+# reconciles the same magnitude exactly
+n5 = write_bill("n5.json", raw=(
+    '{"currency": "USD", "total": 1e9000, "items": [{"name": "D", '
+    '"amount": 1e9000, "category": "dining"}], '
+    '"plugins": ["ihg_voucher"], "plugin_config": '
+    '{"ihg_voucher": {"voucher_value_local": 20}}}'))
+code, out = cli("check", n5)
+ok(code == 1 and "too large to report an exact voucher count" in out,
+   (code, out))
+ok("Traceback" not in out and "crashed" not in out
+   and "integer string conversion" not in out, out)
+ok("1E+9000" in out and len(out) < 2000, out)
+core_huge = write_bill("core_huge.json", raw=(
+    '{"currency": "USD", "total": 1e9000, "items": [{"name": "D", '
+    '"amount": 1e9000, "category": "dining"}]}'))
+code, out = cli("check", core_huge)
+ok(code == 0 and "PASS" in out and "1E+9000" in out, (code, out))
+# Tiny voucher value -> same friendly error, not a crash
+lines, e, code = plugin(100, {"voucher_value_local": Decimal("1E-9000")})
+ok(any("too large to report an exact voucher count" in x for x in e),
+   (lines, e))
+# Huge expected_vouchers -> friendly error, not a crash on printing it
+lines, e, code = plugin(100, {"voucher_value_local": 20,
+                              "expected_vouchers": Decimal("1E+9000")})
+ok(any("expected_vouchers is too large" in x for x in e), (lines, e))
+# Huge but printable magnitudes still work exactly
+lines, e, code = plugin(Decimal("1E+100"), {"voucher_value_local": 20})
+ok(not e and any("= 5E+98" in l for l in lines), (lines, e))
+ok(any(l.startswith("Vouchers to use: 5" + "0" * 98 + " ")
+       for l in lines), lines)
+# Tiny dining: truncated scientific approximation, 0 vouchers, no crash
+lines, e, code = plugin(Decimal("1E-100"), {"voucher_value_local": 3})
+ok(not e and any("approx 3.33333E-101, truncated down" in l
+                 for l in lines), (lines, e))
+ok(any("use: 0" in l for l in lines), lines)
 
 print(f"{passed} tests passed")

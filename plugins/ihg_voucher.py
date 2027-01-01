@@ -21,14 +21,25 @@ fraction <0.5 down, 0.5-0.8 user choice (exit 2), >0.8 up.
 Voucher value and exchange rate must be positive numbers; a dining
 category that does not exist on the bill is an error, never silently 0.
 Categories differing from the dining category only by case/whitespace
-(e.g. "dining" and "Dining" on one bill) are an error too -- counting
-only the exact-spelling part would silently undercount vouchers.
+(e.g. "dining" and "Dining" on one bill) are an error too, as are
+near-miss spellings of it (e.g. "dinning" beside "dining") -- counting
+only the exact-spelling part would silently undercount vouchers. A
+genuinely distinct category that close to the dining category must be
+renamed; distinct custom categories far from it are unaffected.
 Unknown config keys are errors, never silently ignored: a misspelled
 "payble" must not skip the payable cross-check and still PASS.
+Non-terminating ratios print the exact fraction plus an approximation
+truncated down (never rounded), labelled as such, so the approximation
+can never appear to cross a 0.5/0.8 band threshold it does not cross.
+A dining/voucher ratio of 1E+4000 or more is a friendly error, not a
+crash: an exact voucher count that large cannot even be printed
+(Python's integer-to-string limit), and is almost certainly an
+exponent/transcription error.
 The payable cross-check is exact (no rounding to cents), like the core.
 Rounding up can make the deduction exceed the dining total: that is not
 capped (rule undecided) but the deduction amount is always printed.
 """
+import difflib
 import math
 from decimal import Decimal, localcontext
 from fractions import Fraction
@@ -65,10 +76,14 @@ def _number(value, field, errors, positive=False):
 
 
 def fmt(x):
+    """Exact decimal; extreme magnitudes in exact scientific notation
+    (1E+9000) instead of expanding to thousands of digits."""
     if x == 0:
         return "0.00"
     with localcontext() as ctx:
         ctx.prec = max(50, len(x.as_tuple().digits) + 10)
+        if x.adjusted() > 50 or x.adjusted() < -50:
+            return format(x.normalize(), "E")
         s = format(x.normalize(), "f")
     if "." not in s:
         return s + ".00"
@@ -81,17 +96,99 @@ def esc(s):
 
 
 def _unknown_key_errors(config, known, prefix=""):
-    return [f"unknown config key {prefix + str(k)!r} (known: "
-            f"{', '.join(sorted(known))}) -- check spelling, "
-            f"refusing to ignore it"
-            for k in config if k not in known]
+    errors = []
+    for k in config:
+        if k in known:
+            continue
+        hint = ""
+        if isinstance(k, str):
+            close = difflib.get_close_matches(k, sorted(known), n=1,
+                                              cutoff=0.6)
+            if close:
+                hint = f" -- did you mean {prefix + close[0]!r}?"
+        errors.append(f"unknown config key {prefix + str(k)!r} (known: "
+                      f"{', '.join(sorted(known))}){hint} "
+                      f"refusing to ignore it")
+    return errors
+
+
+def _edit_distance(a, b, cap=2):
+    """Levenshtein distance, early-capped above `cap` (returns cap+1).
+    Duplicated from the core: plugins stay low-coupling."""
+    if abs(len(a) - len(b)) > cap:
+        return cap + 1
+    prev = list(range(len(b) + 1))
+    for i, ca in enumerate(a, 1):
+        cur = [i]
+        for j, cb in enumerate(b, 1):
+            cur.append(min(prev[j] + 1, cur[j - 1] + 1,
+                           prev[j - 1] + (ca != cb)))
+        if min(cur) > cap:
+            return cap + 1
+        prev = cur
+    return prev[-1]
+
+
+def _similar_category(a, b):
+    """True if a looks like a misspelling of b (see core for rationale):
+    equal ignoring case/whitespace, edit distance 1, or distance 2 for
+    longer names. Distinct custom categories far from b are unaffected."""
+    na, nb = a.strip().casefold(), b.strip().casefold()
+    if na == nb:
+        return True
+    if not na or not nb:
+        return False
+    if min(len(na), len(nb)) < 4 and na[0] != nb[0]:
+        return False
+    dist = _edit_distance(na, nb)
+    return dist <= 1 or (dist == 2 and max(len(na), len(nb)) >= 6)
+
+
+def _floor_log10(ratio):
+    """floor(log10(ratio)) for a positive Fraction, exactly."""
+    exp = int((ratio.numerator.bit_length()
+               - ratio.denominator.bit_length()) * 0.30103)
+    while ratio < Fraction(10) ** exp:
+        exp -= 1
+    while ratio >= Fraction(10) ** (exp + 1):
+        exp += 1
+    return exp
+
+
+def _truncated_approx(ratio):
+    """Approximation truncated DOWN (floor), never rounded: a ratio of
+    5.49999999... shows 5.499999, never 5.500000, so the approximation
+    cannot appear to cross a 0.5/0.8 band threshold it does not cross.
+    Callers label it as truncated; the exact value is always >= shown
+    (strictly greater for non-terminating ratios). Extreme magnitudes
+    use truncated scientific notation with 6 significant digits."""
+    if ratio and (abs(ratio) < Fraction(1, 1000000)
+                  or abs(ratio) >= 10 ** 15):
+        exp = _floor_log10(abs(ratio))
+        scaled = ratio * Fraction(10) ** (5 - exp)
+        floored = scaled.numerator // scaled.denominator
+        sign = "-" if floored < 0 else ""
+        digits = str(abs(floored)).rjust(6, "0")
+        mantissa = digits[:-5] + "." + digits[-5:]
+        return f"{sign}{mantissa}E{exp:+d}"
+    scaled = (ratio.numerator * 1000000) // ratio.denominator
+    sign = "-" if scaled < 0 else ""
+    mag = abs(scaled)
+    return f"{sign}{mag // 1000000}.{mag % 1000000:06d}"
 
 
 def _ratio_display(ratio):
     """Exact ratio for display; never a rounded decimal that appears to
-    cross a rounding-band threshold (5.49996 must not print as 5.5000
-    while rounding down). Terminating decimals print exactly; others
-    print the exact fraction with an approximation."""
+    cross a rounding-band threshold. Terminating decimals print
+    exactly; others print the exact fraction with a truncated-down
+    approximation. Fractions with huge numerator/denominator (which
+    would hit Python's integer-to-string limit) print only the
+    truncated approximation, labelled as such."""
+    if max(ratio.numerator.bit_length(),
+           ratio.denominator.bit_length()) > 512:
+        return (f"approx {_truncated_approx(ratio)} (truncated down; "
+                f"exact value >= shown; exact fraction omitted -- "
+                f"numerator/denominator too large to print)")
     den, twos, fives = ratio.denominator, 0, 0
     while den % 2 == 0:
         den //= 2
@@ -104,10 +201,8 @@ def _ratio_display(ratio):
         with localcontext() as ctx:
             ctx.prec = len(str(abs(ratio.numerator))) + digits + 10
             return fmt(Decimal(ratio.numerator) / Decimal(ratio.denominator))
-    with localcontext() as ctx:
-        ctx.prec = 30
-        approx = Decimal(ratio.numerator) / Decimal(ratio.denominator)
-    return f"{ratio} (approx {approx:.6f})"
+    return (f"{ratio} (approx {_truncated_approx(ratio)}, truncated "
+            f"down; exact value > shown)")
 
 
 def run(bill, context, config):
@@ -128,6 +223,9 @@ def _run(bill, context, config):
     if not isinstance(cat, str):
         errors.append(f"dining_category is not a string: {cat!r}")
         return lines, errors, None
+    if not cat.strip():
+        errors.append(f"dining_category must not be blank: {cat!r}")
+        return lines, errors, None
     variants = sorted(c for c in context["category_totals"]
                       if c != cat
                       and c.strip().casefold() == cat.strip().casefold())
@@ -135,12 +233,25 @@ def _run(bill, context, config):
         errors.append(f"categories {variants!r} differ from dining_category "
                       f"{cat!r} only by case/whitespace -- unify the "
                       f"spelling, refusing to count only part of dining")
+    similar = sorted(c for c in context["category_totals"]
+                     if c != cat and c not in variants
+                     and _similar_category(c, cat))
     if cat not in context["category_totals"]:
         present = ", ".join(sorted(esc(c) for c in context["category_totals"]))
+        hint = (f" category {similar!r} is similar to dining_category "
+                f"-- check spelling;" if similar else "")
         errors.append(f"dining_category {cat!r} not on this bill "
-                      f"(categories present: {present}) -- check for a "
-                      f"case/spelling mismatch, refusing to assume 0")
+                      f"(categories present: {present}) --{hint} check "
+                      f"for a case/spelling mismatch, refusing to assume 0")
         return lines, errors, None
+    if similar:
+        # e.g. "dinning" beside "dining": counting only the exact
+        # spelling would silently undercount vouchers.
+        errors.append(f"categories {similar!r} are similar to "
+                      f"dining_category {cat!r} (possible spelling "
+                      f"variant) -- unify the spelling, or rename the "
+                      f"distinct category to something less similar; "
+                      f"refusing to count only part of dining")
     dining = context["category_totals"][cat]
 
     amb = config.get("ambassador") or {}
@@ -168,11 +279,22 @@ def _run(bill, context, config):
     expected_vouchers = None
     if config.get("expected_vouchers") is not None:
         ev = config["expected_vouchers"]
+        # Integer check without int(ev) on a huge Decimal, and a
+        # magnitude cap: printing a >4300-digit expected count would
+        # hit Python's integer-to-string limit and crash the plugin.
         if isinstance(ev, bool) or not isinstance(ev, (int, float, Decimal)) \
-                or not (ev == ev and abs(ev) != float("inf")) \
-                or ev != int(ev) or ev < 0:
+                or (isinstance(ev, float) and not math.isfinite(ev)) \
+                or (isinstance(ev, Decimal) and not ev.is_finite()) \
+                or ev < 0 \
+                or (isinstance(ev, float) and not ev.is_integer()) \
+                or (isinstance(ev, Decimal)
+                    and ev != ev.to_integral_value()):
             errors.append(f"expected_vouchers is not a non-negative "
                           f"integer: {ev!r}")
+        elif (isinstance(ev, Decimal) and ev and ev.adjusted() > 4000) \
+                or (isinstance(ev, int) and ev.bit_length() > 13288):
+            errors.append("expected_vouchers is too large (over 1E+4000) "
+                          "-- check for an exponent/transcription error")
         else:
             expected_vouchers = int(ev)
     if errors:
@@ -201,6 +323,20 @@ def _run(bill, context, config):
         # cross the 0.5/0.8 thresholds, and its rounded display did
         # (5.49996 printed as 5.5000 while rounding down).
         ratio = Fraction(dining_after) / Fraction(voucher_local)
+        if ratio >= 10 ** 4000:
+            # Friendly error instead of crashing on Python's 4300-digit
+            # integer-to-string limit when printing the voucher count
+            # (dining 1E+9000 did exactly that). The core still
+            # reconciles such amounts exactly; only the voucher count
+            # is unreportable at this magnitude.
+            errors.append(
+                f"dining/voucher ratio is too large to report an exact "
+                f"voucher count (ratio >= 1E+4000; dining after credit "
+                f"{fmt(dining_after)} {cur}, voucher value "
+                f"{fmt(voucher_local)} {cur}) -- check for an "
+                f"exponent/transcription error; refusing to compute "
+                f"vouchers at this magnitude")
+            return lines, errors, None
         lines.append(f"Ratio: {fmt(dining_after)} / {fmt(voucher_local)} "
                      f"= {_ratio_display(ratio)}")
         whole = ratio.numerator // ratio.denominator

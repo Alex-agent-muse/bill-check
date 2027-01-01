@@ -42,11 +42,29 @@ Exactly one bill path is accepted — extra paths or unknown options exit
 `NaN` and `Infinity` are input errors naming the field. Alignment is
 exact, with no rounding to cents, so 3-decimal currencies reconcile
 correctly — and arithmetic precision covers the full accepted number
-range, so `1e9000 + 1e-9000` does not round back to `1e9000`. A
+range, so `1e9000 + 1e-9000` does not round back to `1e9000` (extreme
+magnitudes print in exact scientific notation, e.g. `1E+9000`). A
 non-zero global `tip` requires an explicit `tip_category`; it is never
 silently assumed to be `"other"`. Plugin names must match
 `[A-Za-z0-9_]+` in full (a trailing newline is invalid, exit `3`); a
 bill JSON can never point at an arbitrary `.py` file.
+
+Unknown keys are input errors (exit `3`) everywhere — top level, inside
+items, and in plugin config — with a "did you mean" hint where one is
+close: a misspelled `plugin` must not skip the plugin and PASS, and a
+misspelled `catagory` must not silently file an item under `other`.
+`plugin_config` entries must belong to a requested plugin; config for
+a plugin that is not run is refused, not ignored. Categories are not
+whitelisted — any custom category (`spa`, `service_charge`, …) is
+allowed, including a tip-only category with no items in it. The one
+restriction is near-miss spellings: a `tip_category` that is not a
+category on the bill but is within edit distance 1 of one (distance 2
+for longer names, e.g. `dinning`/`dinnig` beside `dining`, or a
+case/whitespace variant) is an error, because it would create a
+separate category and silently keep the tip out of the intended total.
+The trade-off: a genuinely distinct category that close to an existing
+one (e.g. `diving` beside `dining`) must be renamed to something less
+similar — for a money tool, a loud rename beats a silent undercount.
 
 ## Writing a plugin
 
@@ -74,13 +92,22 @@ InterContinental bill with no ambassador credit shown deducts the
 US$20-equivalent credit from dining first (with a reminder to have the
 hotel apply it). Rounding: fraction <0.5 down, 0.5–0.8 ask the user
 (exit 2), >0.8 up — decided on the exact ratio, which is also what is
-printed (`5.49996` never displays as `5.5000`). Voucher value and
+printed (`5.49996` never displays as `5.5000`). Non-terminating ratios
+print the exact fraction plus an approximation **truncated down**,
+never rounded, and labelled as such (`approx 5.499999, truncated down;
+exact value > shown`), so the approximation can never appear to cross
+a 0.5/0.8 threshold it does not cross. Voucher value and
 exchange rate must be positive; a `dining_category` that is not on the
 bill is an error, never silently 0, and categories differing from it
-only by case/whitespace (`dining` + `Dining`) are an error rather than
+only by case/whitespace (`dining` + `Dining`) or by a near-miss
+spelling (`dining` + `dinning`) are an error rather than
 a partial count. Unknown config keys (e.g. a misspelled `payble`) are
 errors, never silently ignored, and the `payable` cross-check is exact
-with no rounding to cents. Rounding up can make the deduction exceed
+with no rounding to cents. A dining/voucher ratio of `1E+4000` or more
+(e.g. dining `1e9000`) is a friendly FAIL (exit `1`) explaining that
+an exact voucher count cannot be reported at that magnitude — check
+for an exponent/transcription error — never a crash or traceback; the
+core still reconciles such amounts exactly on its own. Rounding up can make the deduction exceed
 the dining total — that is
 not capped (no rule decided), but the deduction amount is always
 printed and the excess is called out.
