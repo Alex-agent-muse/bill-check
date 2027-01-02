@@ -24,12 +24,17 @@ bill.json:
   "tip_category": "dining",        // required when tip is non-zero: the
                                    // category the global tip counts toward
                                    // (never silently assumed to be "other")
+  "categories": ["dining", "other"],  // optional whitelist: when declared,
+                                   // every item category and tip_category
+                                   // must be in it (exit 3 otherwise)
   "items": [
     {"name": "Room", "amount": 419.55, "category": "other"},
     {"name": "Dinner", "amount": 110.00, "category": "dining", "tip": 5}
   ],
   "plugins": ["ihg_voucher"],
-  "plugin_config": {"ihg_voucher": { ... plugin-specific ... }}
+  "plugin_config": {"ihg_voucher": { ... plugin-specific ... }},
+  "note": "free-text remark"       // optional, ignored by checks;
+                                   // items may carry "note" too
 }
 
 All amounts are parsed as Decimal (never float) and must be JSON numbers:
@@ -38,10 +43,22 @@ Alignment is exact: the itemised sum must equal the total to the last
 digit given (no rounding to cents, so 3-decimal currencies work too).
 Unknown keys are input errors (exit 3), at the top level and inside
 items: a misspelled "plugin" or "catagory" must never be silently
-ignored while the bill PASSes. A tip_category that is not a category
-on the bill but is a near-miss spelling of one (e.g. "dinning" beside
-"dining") is likewise an error; a genuinely distinct custom category
-(e.g. "service_charge") is allowed and creates its own category total.
+ignored while the bill PASSes. Duplicate JSON keys anywhere are an
+input error too: a second "plugins" key must not silently replace the
+first and skip the plugin. A null value inside plugin_config is an
+input error (omit the key instead): "payable": null must not silently
+skip the payable cross-check. A tip_category that is not a category
+on the bill but is a near-miss spelling of one (e.g. "dinning" or
+"dinner" beside "dining") is likewise an error, as are two item
+categories that are near-miss spellings of each other; a genuinely
+distinct custom category (e.g. "service_charge") is allowed and
+creates its own category total. Declaring "categories" (a whitelist)
+is the thorough form: every item category and the tip_category must
+then be in the list, and categories explicitly declared as distinct
+(e.g. both "dining" and "dinner") are trusted as distinct and exempt
+from the near-miss check. The whitelist is only as good as the
+declaration -- a typo repeated in both the whitelist and an item
+still passes -- so declare the smallest set that fits the bill.
 plugin_config entries must belong to a requested plugin -- config for
 a plugin that is not run is refused, not ignored.
 
@@ -54,7 +71,9 @@ plugins/ directory next to this script (or $BILL_CHECK_PLUGIN_DIR) with:
       lines: list[str] to print; errors: list[str] (non-empty => FAIL);
       exit_code: None, or e.g. 2 when a user choice is needed.
       context: {currency, total, items_sum, aligned, category_totals,
-                items} with Decimal values.'''
+                items, declared_categories} with Decimal values;
+                declared_categories is the sorted "categories"
+                whitelist, or None when none was declared.'''
 
 Exit codes: 0 reconciled, 1 mismatch/FAIL (incl. plugin not found or
 crashed), 2 a plugin needs a user choice, 3 usage/input/IO error.
@@ -73,9 +92,10 @@ CENT = Decimal("0.01")
 # newline through ("ihg_voucher\n"), which then failed later as a
 # misleading "plugin not found" instead of an invalid-name error.
 PLUGIN_NAME_RE = re.compile(r"[A-Za-z0-9_]+")
-KNOWN_BILL_KEYS = {"currency", "total", "tip", "tip_category", "items",
-                   "plugins", "plugin_config"}
-KNOWN_ITEM_KEYS = {"name", "amount", "category", "tip"}
+KNOWN_BILL_KEYS = {"currency", "total", "tip", "tip_category",
+                   "categories", "items", "plugins", "plugin_config",
+                   "note"}
+KNOWN_ITEM_KEYS = {"name", "amount", "category", "tip", "note"}
 
 
 def _unknown_key_errors(obj, known, where):
@@ -117,12 +137,17 @@ def _edit_distance(a, b, cap=2):
 def _similar_category(a, b):
     """True if a looks like a misspelling of b rather than a distinct
     category: equal ignoring case/whitespace, or edit distance 1, or
-    distance 2 for longer names (transpositions like "dinnig").
-    Distinct custom categories far from every existing one ("spa",
-    "service_charge") are not similar and stay allowed; a genuinely
-    distinct category that is this close to another ("diving" beside
-    "dining") must be renamed -- silently splitting a category total
-    undercounts money, which is the worse failure for this tool."""
+    distance 2 for longer names (transpositions like "dinnig"), or
+    distance 3 with a shared 3-letter prefix ("dinner" beside
+    "dining" -- a real undercount that distance 2 let through; the
+    prefix requirement keeps distinct pairs like "lounge"/"lunch"
+    allowed). Distinct custom categories far from every existing one
+    ("spa", "service_charge") are not similar and stay allowed; a
+    genuinely distinct category that is this close to another
+    ("diving" beside "dining") must be renamed, or both must be
+    declared in "categories" as explicitly distinct -- silently
+    splitting a category total undercounts money, which is the worse
+    failure for this tool."""
     na, nb = a.strip().casefold(), b.strip().casefold()
     if na == nb:
         return True
@@ -130,8 +155,17 @@ def _similar_category(a, b):
         return False
     if min(len(na), len(nb)) < 4 and na[0] != nb[0]:
         return False  # short distinct names: "tea" vs "sea", "bar"/"car"
-    dist = _edit_distance(na, nb)
-    return dist <= 1 or (dist == 2 and max(len(na), len(nb)) >= 6)
+    dist = _edit_distance(na, nb, cap=3)
+    if dist <= 1 or (dist == 2 and max(len(na), len(nb)) >= 6):
+        return True
+    if dist == 3 and max(len(na), len(nb)) >= 6:
+        prefix = 0
+        for ca, cb in zip(na, nb):
+            if ca != cb:
+                break
+            prefix += 1
+        return prefix >= 3
+    return False
 
 
 def to_decimal(value, field, errors):
@@ -210,6 +244,8 @@ def _reconcile(bill):
     if not isinstance(bill, dict):
         return None, [f"bill must be a JSON object, got {type(bill).__name__}"]
     errors.extend(_unknown_key_errors(bill, KNOWN_BILL_KEYS, "bill"))
+    if "note" in bill and not isinstance(bill["note"], str):
+        errors.append(f"note is not a string: {bill['note']!r}")
     if "plugins" in bill:
         plugins = bill["plugins"]
         if not isinstance(plugins, list) or \
@@ -236,6 +272,51 @@ def _reconcile(bill):
                     errors.append(f"invalid plugin name in plugin_config: "
                                   f"{n!r} (only letters, digits and "
                                   f"underscore allowed)")
+            # A null anywhere in plugin_config would be read by a
+            # plugin as "not configured" and silently skip whatever
+            # check that key was meant to run ("payable": null). The
+            # core does not know plugin keys, but null-as-absent is
+            # never a safe meaning for a transcribed bill: omit the
+            # key instead. Checked here so it is an input error
+            # (exit 3), not a plugin FAIL.
+            def _null_scan(obj, where):
+                if isinstance(obj, dict):
+                    for k, v in obj.items():
+                        if v is None:
+                            errors.append(
+                                f"{where}.{k} is null -- omit the key "
+                                f"instead of null, refusing to silently "
+                                f"skip its check")
+                        else:
+                            _null_scan(v, f"{where}.{k}")
+                elif isinstance(obj, list):
+                    for j, v in enumerate(obj):
+                        if v is None:
+                            errors.append(
+                                f"{where}[{j}] is null -- omit it "
+                                f"instead of null, refusing to silently "
+                                f"skip its check")
+                        else:
+                            _null_scan(v, f"{where}[{j}]")
+            _null_scan(configs, "plugin_config")
+    declared = None
+    if "categories" in bill:
+        cats = bill["categories"]
+        if not isinstance(cats, list) or not cats or \
+                not all(isinstance(c, str) and c.strip() for c in cats):
+            errors.append(f"categories must be a non-empty list of "
+                          f"non-blank category names: {cats!r}")
+        else:
+            seen = {}
+            for c in cats:
+                key = c.strip().casefold()
+                if key in seen:
+                    errors.append(
+                        f"categories contains duplicate/variant entries "
+                        f"{seen[key]!r} and {c!r} -- declare each "
+                        f"category once, in one spelling")
+                seen[key] = c
+            declared = set(cats)
     currency = bill.get("currency", "")
     if not isinstance(currency, str):
         errors.append(f"currency is not a string: {currency!r}")
@@ -261,6 +342,9 @@ def _reconcile(bill):
         name = it.get("name")
         if not isinstance(name, str):
             errors.append(f"items[{i}].name is not a string: {name!r}")
+        if "note" in it and not isinstance(it["note"], str):
+            errors.append(f"items[{i}].note is not a string: "
+                          f"{it['note']!r}")
         cat = it.get("category", "other")
         if not isinstance(cat, str):
             errors.append(f"items[{i}].category is not a string: {cat!r}")
@@ -268,6 +352,15 @@ def _reconcile(bill):
             errors.append(f"items[{i}].category must not be blank: {cat!r}")
         else:
             item_categories.add(cat)
+            if declared is not None and cat not in declared:
+                close = difflib.get_close_matches(cat, sorted(declared),
+                                                  n=1, cutoff=0.6)
+                hint = f" -- did you mean {close[0]!r}?" if close else ""
+                errors.append(
+                    f"items[{i}].category {cat!r} is not in declared "
+                    f"categories {sorted(declared)!r}{hint} -- check "
+                    f"spelling, or add it to categories if it is a "
+                    f"genuinely distinct category")
         if "amount" not in it:
             errors.append(f"items[{i}].amount is required")
             amt = None
@@ -280,9 +373,31 @@ def _reconcile(bill):
         items_sum += amt + tip
         category_totals[cat] = category_totals.get(cat, Decimal("0")) + amt + tip
         lines.append((name, cat, amt, tip))
+    # Two item categories that are near-miss spellings of each other
+    # ("dining" + "dinner") split one intended total in two and
+    # silently undercount whatever a plugin reads from it. Explicitly
+    # declaring both in "categories" trusts them as distinct.
+    for a in sorted(item_categories):
+        for b in sorted(item_categories):
+            if a >= b:
+                continue
+            if declared is not None:
+                # Whitelist governs: both declared = explicitly
+                # distinct; either undeclared already errored above.
+                continue
+            if _similar_category(a, b):
+                errors.append(
+                    f"categories {a!r} and {b!r} are similar spellings "
+                    f"-- unify the spelling, rename the distinct "
+                    f"category to something less similar, or declare "
+                    f"both in categories if they are genuinely "
+                    f"distinct; refusing to split a category total")
     global_tip = to_decimal(bill.get("tip", 0), "tip", errors)
     tip_category = bill.get("tip_category")
-    if tip_category is not None and not isinstance(tip_category, str):
+    if "tip_category" in bill and tip_category is None:
+        errors.append("tip_category is null -- omit the key instead of "
+                      "null, refusing to silently skip its check")
+    elif tip_category is not None and not isinstance(tip_category, str):
         errors.append(f"tip_category is not a string: {tip_category!r}")
     if global_tip and tip_category is None:
         # A non-zero global tip must say which category it counts toward.
@@ -294,11 +409,23 @@ def _reconcile(bill):
         # not become live the day a tip is added.
         if not tip_category.strip():
             errors.append(f"tip_category must not be blank: {tip_category!r}")
-        elif tip_category not in item_categories:
-            # A near-miss of an existing category ("dinning" beside
-            # "dining") would create a separate category and silently
-            # keep the tip out of the intended total. A distinct custom
-            # category far from all existing ones is allowed.
+        elif declared is not None and tip_category not in declared:
+            close = difflib.get_close_matches(tip_category,
+                                              sorted(declared),
+                                              n=1, cutoff=0.6)
+            hint = f" -- did you mean {close[0]!r}?" if close else ""
+            errors.append(
+                f"tip_category {tip_category!r} is not in declared "
+                f"categories {sorted(declared)!r}{hint} -- check "
+                f"spelling, or add it to categories if it is a "
+                f"genuinely distinct category")
+        elif tip_category not in item_categories and not (
+                declared is not None and tip_category in declared):
+            # A near-miss of an existing category ("dinning"/"dinner"
+            # beside "dining") would create a separate category and
+            # silently keep the tip out of the intended total. A
+            # distinct custom category far from all existing ones is
+            # allowed, as is one explicitly declared in categories.
             similar = sorted(c for c in item_categories
                              if _similar_category(tip_category, c))
             if similar:
@@ -307,7 +434,8 @@ def _reconcile(bill):
                     f"this bill but is similar to {similar!r} -- check "
                     f"spelling, refusing to create a separate category "
                     f"for the tip (if it is a genuinely distinct "
-                    f"category, rename it to something less similar)")
+                    f"category, rename it to something less similar, "
+                    f"or declare it in categories)")
     if errors:
         return None, errors
     if global_tip:
@@ -325,6 +453,8 @@ def _reconcile(bill):
         "items_sum": items_sum, "diff": diff, "aligned": aligned,
         "category_totals": category_totals,
         "items": lines, "global_tip": global_tip,
+        "declared_categories": sorted(declared)
+        if declared is not None else None,
     }
     return context, errors
 
@@ -351,6 +481,22 @@ def load_plugin(name):
 
 def _reject_constant(value):
     raise ValueError(f"invalid JSON constant: {value}")
+
+
+def _no_duplicate_keys(pairs):
+    """object_pairs_hook: duplicate JSON keys are an input error.
+    Plain json.load keeps the last value, so a duplicated "plugins"
+    key (["ihg_voucher"] then []) silently skipped the plugin and
+    PASSed; the same trick on "total"/"amount"/"payable" would
+    silently replace the checked number."""
+    obj = {}
+    for k, v in pairs:
+        if k in obj:
+            raise ValueError(f"duplicate key {k!r} in JSON object -- "
+                             f"refusing to let the later value "
+                             f"silently replace the earlier one")
+        obj[k] = v
+    return obj
 
 
 def main(argv):
@@ -391,7 +537,8 @@ def main(argv):
     try:
         with open(path, encoding="utf-8") as f:
             bill = json.load(f, parse_float=Decimal,
-                             parse_constant=_reject_constant)
+                             parse_constant=_reject_constant,
+                             object_pairs_hook=_no_duplicate_keys)
     except Exception as e:
         print(f"FAIL: cannot read bill JSON: {e}")
         return 3

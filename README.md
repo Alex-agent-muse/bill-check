@@ -25,11 +25,13 @@ bill-check check bill.json [--plugin NAME ...]
     {"name": "Room+city tax", "amount": 419.55, "category": "other"},
     {"name": "Dining", "amount": 110.00, "category": "dining", "tip": 0}
   ],
+  "categories": ["dining", "other"],
   "plugins": ["ihg_voucher"],
   "plugin_config": {
     "ihg_voucher": {"payable": 493.10, "expected_vouchers": 6,
                     "voucher_value_local": 17.45}
-  }
+  },
+  "note": "optional free-text remark, ignored by checks"
 }
 ```
 
@@ -53,18 +55,38 @@ Unknown keys are input errors (exit `3`) everywhere — top level, inside
 items, and in plugin config — with a "did you mean" hint where one is
 close: a misspelled `plugin` must not skip the plugin and PASS, and a
 misspelled `catagory` must not silently file an item under `other`.
+The one deliberate exception is `note`: a free-text string remark is
+allowed at the top level and inside items, ignored by every check
+(a non-string `note` is still an error). Duplicate JSON keys anywhere
+are an input error too — a second `plugins` key must not silently
+replace the first and skip the plugin. A `null` value inside
+`plugin_config` is an input error (omit the key instead): `payable:
+null` must not silently skip the payable cross-check.
 `plugin_config` entries must belong to a requested plugin; config for
-a plugin that is not run is refused, not ignored. Categories are not
-whitelisted — any custom category (`spa`, `service_charge`, …) is
-allowed, including a tip-only category with no items in it. The one
-restriction is near-miss spellings: a `tip_category` that is not a
-category on the bill but is within edit distance 1 of one (distance 2
-for longer names, e.g. `dinning`/`dinnig` beside `dining`, or a
-case/whitespace variant) is an error, because it would create a
-separate category and silently keep the tip out of the intended total.
-The trade-off: a genuinely distinct category that close to an existing
-one (e.g. `diving` beside `dining`) must be renamed to something less
-similar — for a money tool, a loud rename beats a silent undercount.
+a plugin that is not run is refused, not ignored.
+
+Categories: any custom category (`spa`, `service_charge`, …) is
+allowed by default, including a tip-only category with no items in
+it. The restriction is near-miss spellings: a `tip_category` that is
+not a category on the bill but is within edit distance 1 of one
+(distance 2 for longer names, distance 3 with a shared 3-letter
+prefix — `dinning`/`dinnig`/`dinner` beside `dining`, or a
+case/whitespace variant) is an error, and so are two item categories
+that are near-miss spellings of each other, because they would split
+one intended total and silently undercount whatever reads it. The
+thorough form is declaring a whitelist, `"categories": ["dining",
+"other"]`: every item category and the `tip_category` must then be
+in the list (exit `3` otherwise, with a "did you mean" hint), and
+categories explicitly declared as distinct — both `dining` and
+`dinner` in the list — are trusted as distinct and exempt from the
+near-miss check. Boundary: the whitelist is only as good as the
+declaration; a typo repeated in both the whitelist and an item still
+passes, so declare the smallest set that fits the bill. Without a
+whitelist the near-miss check is a heuristic: distinct pairs like
+`lounge`/`lunch` pass, but a genuinely distinct category that close
+to an existing one (e.g. `diving` beside `dining`) must be renamed
+or declared — for a money tool, a loud rename beats a silent
+undercount.
 
 ## Writing a plugin
 
@@ -76,7 +98,7 @@ NAME = "my_plugin"
 def run(bill, context, config):
     """Return (lines, errors, exit_code).
     context: {currency, total, items_sum, diff, aligned, category_totals,
-              items, global_tip}
+              items, global_tip, declared_categories}
     (Decimal values). Non-empty errors => FAIL; exit_code e.g. 2 = ask user.
     """
     return ["hello"], [], None
@@ -102,7 +124,12 @@ bill is an error, never silently 0, and categories differing from it
 only by case/whitespace (`dining` + `Dining`) or by a near-miss
 spelling (`dining` + `dinning`) are an error rather than
 a partial count. Unknown config keys (e.g. a misspelled `payble`) are
-errors, never silently ignored, and the `payable` cross-check is exact
+errors, never silently ignored; a `null` config value (`payable`,
+`expected_vouchers`, `voucher_value_local`, `ambassador`,
+`ambassador.usd_rate`) is an error, never read as "not configured"
+(omit the key instead), and a non-object `ambassador` (`[]`, `0`,
+`""`) is an error, never treated as unconfigured. The `payable`
+cross-check is exact
 with no rounding to cents. A dining/voucher ratio of `1E+4000` or more
 (e.g. dining `1e9000`) is a friendly FAIL (exit `1`) explaining that
 an exact voucher count cannot be reported at that magnitude — check

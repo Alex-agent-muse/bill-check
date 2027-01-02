@@ -27,7 +27,15 @@ only the exact-spelling part would silently undercount vouchers. A
 genuinely distinct category that close to the dining category must be
 renamed; distinct custom categories far from it are unaffected.
 Unknown config keys are errors, never silently ignored: a misspelled
-"payble" must not skip the payable cross-check and still PASS.
+"payble" must not skip the payable cross-check and still PASS. A null
+config value ("payable": null, likewise expected_vouchers,
+voucher_value_local, ambassador, ambassador.usd_rate) is an error,
+never read as "not configured" -- omit the key instead; the core
+also rejects nulls in plugin_config as an input error (exit 3). An
+"ambassador" that is not an object ([], 0, "") is an error, never
+treated as unconfigured. Categories explicitly declared distinct in
+the bill's "categories" whitelist are exempt from the near-miss
+check: declaring both "dining" and "dinner" trusts them as distinct.
 Non-terminating ratios print the exact fraction plus an approximation
 truncated down (never rounded), labelled as such, so the approximation
 can never appear to cross a 0.5/0.8 band threshold it does not cross.
@@ -131,8 +139,11 @@ def _edit_distance(a, b, cap=2):
 
 def _similar_category(a, b):
     """True if a looks like a misspelling of b (see core for rationale):
-    equal ignoring case/whitespace, edit distance 1, or distance 2 for
-    longer names. Distinct custom categories far from b are unaffected."""
+    equal ignoring case/whitespace, edit distance 1, distance 2 for
+    longer names, or distance 3 with a shared 3-letter prefix
+    ("dinner" beside "dining"). Distinct custom categories far from
+    b are unaffected; categories explicitly declared distinct in the
+    bill's "categories" whitelist are exempt (handled by caller)."""
     na, nb = a.strip().casefold(), b.strip().casefold()
     if na == nb:
         return True
@@ -140,8 +151,17 @@ def _similar_category(a, b):
         return False
     if min(len(na), len(nb)) < 4 and na[0] != nb[0]:
         return False
-    dist = _edit_distance(na, nb)
-    return dist <= 1 or (dist == 2 and max(len(na), len(nb)) >= 6)
+    dist = _edit_distance(na, nb, cap=3)
+    if dist <= 1 or (dist == 2 and max(len(na), len(nb)) >= 6):
+        return True
+    if dist == 3 and max(len(na), len(nb)) >= 6:
+        prefix = 0
+        for ca, cb in zip(na, nb):
+            if ca != cb:
+                break
+            prefix += 1
+        return prefix >= 3
+    return False
 
 
 def _floor_log10(ratio):
@@ -233,8 +253,10 @@ def _run(bill, context, config):
         errors.append(f"categories {variants!r} differ from dining_category "
                       f"{cat!r} only by case/whitespace -- unify the "
                       f"spelling, refusing to count only part of dining")
+    declared = context.get("declared_categories") or []
     similar = sorted(c for c in context["category_totals"]
                      if c != cat and c not in variants
+                     and not (cat in declared and c in declared)
                      and _similar_category(c, cat))
     if cat not in context["category_totals"]:
         present = ", ".join(sorted(esc(c) for c in context["category_totals"]))
@@ -249,14 +271,21 @@ def _run(bill, context, config):
         # spelling would silently undercount vouchers.
         errors.append(f"categories {similar!r} are similar to "
                       f"dining_category {cat!r} (possible spelling "
-                      f"variant) -- unify the spelling, or rename the "
-                      f"distinct category to something less similar; "
-                      f"refusing to count only part of dining")
+                      f"variant) -- unify the spelling, rename the "
+                      f"distinct category to something less similar, "
+                      f"or declare both in categories; refusing to "
+                      f"count only part of dining")
     dining = context["category_totals"][cat]
 
-    amb = config.get("ambassador") or {}
+    # Present-but-null / present-but-wrong-type optional config is an
+    # error, never "not configured": "payable": null used to skip the
+    # payable cross-check and PASS, "ambassador": []/0/"" was read as
+    # unconfigured via `or {}`. Omit the key to leave it unset.
+    amb = config.get("ambassador", {})
     if not isinstance(amb, dict):
-        errors.append(f"ambassador config is not an object: {amb!r}")
+        errors.append(f"ambassador config is not an object: {amb!r} "
+                      f"-- if it is null, omit the key instead of "
+                      f"null/[]/0/\"\"")
         return lines, errors, None
     errors.extend(_unknown_key_errors(amb, KNOWN_AMBASSADOR_KEYS,
                                       prefix="ambassador."))
@@ -264,21 +293,40 @@ def _run(bill, context, config):
         if flag in amb and not isinstance(amb[flag], bool):
             errors.append(f"ambassador.{flag} is not a boolean: {amb[flag]!r}")
     rate = None
-    if amb.get("usd_rate") is not None:
-        rate = _number(amb["usd_rate"], "ambassador.usd_rate", errors,
-                       positive=True)
+    if "usd_rate" in amb:
+        if amb["usd_rate"] is None:
+            errors.append("ambassador.usd_rate is null -- omit the key "
+                          "instead of null, refusing to silently skip it")
+        else:
+            rate = _number(amb["usd_rate"], "ambassador.usd_rate", errors,
+                           positive=True)
     voucher_local = None
-    if config.get("voucher_value_local") is not None:
-        voucher_local = _number(config["voucher_value_local"],
-                                "voucher_value_local", errors, positive=True)
+    if "voucher_value_local" in config:
+        if config["voucher_value_local"] is None:
+            errors.append("voucher_value_local is null -- omit the key "
+                          "instead of null, refusing to silently skip it")
+        else:
+            voucher_local = _number(config["voucher_value_local"],
+                                    "voucher_value_local", errors,
+                                    positive=True)
     elif rate is not None:
         voucher_local = VOUCHER_USD * rate
     payable = None
-    if config.get("payable") is not None:
-        payable = _number(config["payable"], "payable", errors)
+    if "payable" in config:
+        if config["payable"] is None:
+            errors.append("payable is null -- omit the key instead of "
+                          "null, refusing to silently skip the payable "
+                          "cross-check")
+        else:
+            payable = _number(config["payable"], "payable", errors)
     expected_vouchers = None
-    if config.get("expected_vouchers") is not None:
+    if "expected_vouchers" in config:
         ev = config["expected_vouchers"]
+        if ev is None:
+            errors.append("expected_vouchers is null -- omit the key "
+                          "instead of null, refusing to silently skip "
+                          "the cross-check")
+            ev = 0  # placeholder; errors already recorded
         # Integer check without int(ev) on a huge Decimal, and a
         # magnitude cap: printing a >4300-digit expected count would
         # hit Python's integer-to-string limit and crash the plugin.

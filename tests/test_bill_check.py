@@ -255,22 +255,28 @@ code, out = cli("check", forge)
 ok(code == 1 and "\nPASS: reconciled." not in out, (code, out))
 
 # --- D-class defects (post-merge re-review) ---
-# D1: dining/Dining split must error, not silently count only "dining"
+# D1: dining/Dining split must error, not silently count only "dining".
+# Since G2 the core itself rejects similar item categories (exit 3);
+# the plugin check remains as defence for contexts built elsewhere,
+# exercised here with a hand-built context.
 bill = {"currency": "USD", "total": 100,
         "items": [{"name": "D", "amount": 60, "category": "dining"},
                   {"name": "D2", "amount": 40, "category": "Dining"}]}
-ctx, e = reconcile(bill); ok(not e, e)
-lines, e, code = ihg_voucher.run(bill, ctx, {"voucher_value_local": 20})
+ctx, e = reconcile(bill)
+ok(ctx is None and any("similar spellings" in x for x in e), e)
+def split_ctx(cat2):
+    return {"currency": "USD", "total": Decimal("100"),
+            "category_totals": {"dining": Decimal("60"),
+                                cat2: Decimal("40")}}
+lines, e, code = ihg_voucher.run(bill, split_ctx("Dining"),
+                                 {"voucher_value_local": 20})
 ok(any("only by case/whitespace" in x for x in e), (lines, e))
 ok(not any("Vouchers to use" in l for l in lines), lines)
 # Whitespace variant and configured-category variant likewise
-bill["items"][1]["category"] = " dining"
-ctx, _ = reconcile(bill)
-lines, e, code = ihg_voucher.run(bill, ctx, {"voucher_value_local": 20})
+lines, e, code = ihg_voucher.run(bill, split_ctx(" dining"),
+                                 {"voucher_value_local": 20})
 ok(any("only by case/whitespace" in x for x in e), (lines, e))
-bill["items"][1]["category"] = "Dining"
-ctx, _ = reconcile(bill)
-lines, e, code = ihg_voucher.run(bill, ctx,
+lines, e, code = ihg_voucher.run(bill, split_ctx("Dining"),
     {"dining_category": "Dining", "voucher_value_local": 20})
 ok(any("only by case/whitespace" in x for x in e), (lines, e))
 
@@ -465,13 +471,19 @@ ctx, e = reconcile({"total": 12, "tip": 2, "tip_category": "sea",
                     "items": [{"name": "T", "amount": 10,
                                "category": "tea"}]})
 ok(not e and ctx["category_totals"]["sea"] == Decimal("2"), (ctx, e))
-# Item category near-miss beside dining errors in the plugin, and a
-# lone near-miss category gets a spelling hint, not a silent 0
+# Item category near-miss beside dining: core rejects since G2;
+# plugin check kept as defence (hand-built context). A lone
+# near-miss category gets a spelling hint, not a silent 0
 bill = {"currency": "USD", "total": 117,
         "items": [{"name": "D", "amount": 100, "category": "dining"},
                   {"name": "D2", "amount": 17, "category": "dinning"}]}
-ctx, e = reconcile(bill); ok(not e, e)
-lines, e, code = ihg_voucher.run(bill, ctx, {"voucher_value_local": 20})
+ctx, e = reconcile(bill)
+ok(ctx is None and any("similar spellings" in x for x in e), e)
+lines, e, code = ihg_voucher.run(bill,
+    {"currency": "USD", "total": Decimal("117"),
+     "category_totals": {"dining": Decimal("100"),
+                         "dinning": Decimal("17")}},
+    {"voucher_value_local": 20})
 ok(any("similar to dining_category" in x for x in e), (lines, e))
 ok(not any("Vouchers to use" in l for l in lines), lines)
 bill = {"currency": "USD", "total": 100,
@@ -517,5 +529,177 @@ lines, e, code = plugin(Decimal("1E-100"), {"voucher_value_local": 3})
 ok(not e and any("approx 3.33333E-101, truncated down" in l
                  for l in lines), (lines, e))
 ok(any("use: 0" in l for l in lines), lines)
+
+# --- G-class defects (Call2Claude re-review) ---
+# G1: tip_category "dinner" beside "dining" items (edit distance 3)
+# used to PASS with the tip outside dining (5 vouchers, should be 6).
+# Undeclared: similar-category check now catches distance-3/shared-
+# prefix. Declared whitelist without "dinner": whitelist error.
+# Both declared: explicitly distinct, allowed.
+g1 = {"currency": "USD", "total": 117, "tip": 17, "tip_category": "dinner",
+      "items": [{"name": "D", "amount": 100, "category": "dining"}],
+      "plugins": ["ihg_voucher"],
+      "plugin_config": {"ihg_voucher": {"voucher_value_local": 20}}}
+ctx, e = reconcile(g1)
+ok(ctx is None and any("tip_category 'dinner'" in x and "similar" in x
+                       for x in e), e)
+code, out = cli("check", write_bill("g1.json", g1))
+ok(code == 3 and "PASS" not in out, (code, out))
+ctx, e = reconcile(dict(g1, categories=["dining", "other"]))
+ok(ctx is None and any("tip_category 'dinner' is not in declared "
+                       "categories" in x for x in e), e)
+ctx, e = reconcile(dict(g1, categories=["dining", "dinner"]))
+ok(not e and ctx["category_totals"]["dinner"] == Decimal("17"), (ctx, e))
+# Distinct pair sharing only a short prefix stays allowed undeclared
+ctx, e = reconcile({"total": 30, "items": [
+    {"name": "L", "amount": 10, "category": "lounge"},
+    {"name": "Lu", "amount": 20, "category": "lunch"}]})
+ok(not e, e)
+
+# G2: items dining 60 + dinner 40 used to PASS counting only dining
+# (3 vouchers, should be 5 if dinner was meant as dining).
+g2 = {"currency": "USD", "total": 100,
+      "items": [{"name": "D", "amount": 60, "category": "dining"},
+                {"name": "D2", "amount": 40, "category": "dinner"}],
+      "plugins": ["ihg_voucher"],
+      "plugin_config": {"ihg_voucher": {"voucher_value_local": 20}}}
+ctx, e = reconcile(g2)
+ok(ctx is None and any("'dinner' and 'dining'" in x
+                       or "'dining' and 'dinner'" in x for x in e), e)
+code, out = cli("check", write_bill("g2.json", g2))
+ok(code == 3 and "PASS" not in out
+   and "Vouchers to use" not in out, (code, out))
+ctx, e = reconcile(dict(g2, categories=["dining", "other"]))
+ok(ctx is None and any("items[1].category 'dinner' is not in "
+                       "declared categories" in x for x in e), e)
+# Both declared distinct: counts dining only, explicitly (3 vouchers)
+code, out = cli("check", write_bill(
+    "g2_declared.json", dict(g2, categories=["dining", "dinner"])))
+ok(code == 0 and "Vouchers to use: 3" in out and "PASS" in out,
+   (code, out))
+# Whitelist validation: shape, duplicates/variants, default "other"
+for cats, frag in [([], "categories must be a non-empty list"),
+                   ("dining", "categories must be a non-empty list"),
+                   ([1], "categories must be a non-empty list"),
+                   ([""], "categories must be a non-empty list"),
+                   (None, "categories must be a non-empty list"),
+                   (["dining", "dining"], "duplicate/variant"),
+                   (["dining", "Dining"], "duplicate/variant")]:
+    ctx, e = reconcile({"total": 1, "categories": cats,
+                        "items": [{"name": "x", "amount": 1,
+                                   "category": "dining"}]})
+    ok(ctx is None and any(frag in x for x in e), (cats, e))
+ctx, e = reconcile({"total": 1, "categories": ["dining"],
+                    "items": [{"name": "x", "amount": 1}]})
+ok(ctx is None and any("items[0].category 'other' is not in declared"
+                       in x for x in e), e)
+# Declared-but-unused and tip-only declared categories are fine
+ctx, e = reconcile({"total": 117, "tip": 17, "tip_category": "spa",
+                    "categories": ["dining", "spa", "parking"],
+                    "items": [{"name": "D", "amount": 100,
+                               "category": "dining"}]})
+ok(not e and ctx["declared_categories"] == ["dining", "parking", "spa"],
+   (ctx, e))
+
+# G3: null optional config used to be read as absent and PASS with
+# the cross-check skipped. Core rejects nulls in plugin_config
+# (exit 3); plugin rejects them too (direct API).
+for key in ("payable", "expected_vouchers", "voucher_value_local",
+            "ambassador"):
+    cfg = {"voucher_value_local": 20, key: None}
+    if key == "voucher_value_local":
+        cfg = {"voucher_value_local": None}
+    bill = {"currency": "USD", "total": 100,
+            "items": [{"name": "D", "amount": 100, "category": "dining"}],
+            "plugins": ["ihg_voucher"],
+            "plugin_config": {"ihg_voucher": cfg}}
+    ctx, e = reconcile(bill)
+    ok(ctx is None and any("is null" in x for x in e), (key, e))
+    code, out = cli("check", write_bill(f"g3_{key}.json", bill))
+    ok(code == 3 and "is null" in out and "PASS" not in out,
+       (key, code, out))
+    lines, e, code = plugin(100, cfg)
+    ok(any("is null" in x for x in e), (key, lines, e))
+# Nested null: ambassador.usd_rate
+bill = {"currency": "USD", "total": 100,
+        "items": [{"name": "D", "amount": 100, "category": "dining"}],
+        "plugins": ["ihg_voucher"],
+        "plugin_config": {"ihg_voucher": {
+            "ambassador": {"intercontinental": True, "usd_rate": None}}}}
+code, out = cli("check", write_bill("g3_rate.json", bill))
+ok(code == 3 and "usd_rate is null" in out and "PASS" not in out,
+   (code, out))
+lines, e, code = plugin(100, {"ambassador": {"usd_rate": None}})
+ok(any("ambassador.usd_rate is null" in x for x in e), (lines, e))
+# tip_category null likewise (core)
+ctx, e = reconcile({"total": 100, "tip_category": None,
+                    "items": [{"name": "D", "amount": 100,
+                               "category": "dining"}]})
+ok(ctx is None and any("tip_category is null" in x for x in e), e)
+
+# Nit: ambassador []/0/"" used to be treated as unconfigured via or {}
+for amb in ([], 0, "", False):
+    lines, e, code = plugin(100, {"voucher_value_local": 20,
+                                  "ambassador": amb})
+    ok(any("ambassador config is not an object" in x for x in e),
+       (amb, lines, e))
+bill = {"currency": "USD", "total": 100,
+        "items": [{"name": "D", "amount": 100, "category": "dining"}],
+        "plugins": ["ihg_voucher"],
+        "plugin_config": {"ihg_voucher": {"voucher_value_local": 20,
+                                          "ambassador": []}}}
+code, out = cli("check", write_bill("amb_list.json", bill))
+ok(code == 1 and "ambassador config is not an object" in out
+   and "PASS" not in out, (code, out))
+
+# G4: duplicate JSON keys -- the later value must not silently win
+for raw, frag in [
+    ('{"currency": "USD", "total": 100, "items": [{"name": "D", '
+     '"amount": 100, "category": "dining"}], "plugins": '
+     '["ihg_voucher"], "plugins": [], "plugin_config": '
+     '{"ihg_voucher": {"voucher_value_local": 20}}}',
+     "duplicate key 'plugins'"),
+    ('{"total": 999, "total": 100, "items": [{"name": "D", '
+     '"amount": 100, "category": "dining"}]}',
+     "duplicate key 'total'"),
+    ('{"total": 100, "items": [{"name": "D", "amount": 1, '
+     '"amount": 100, "category": "dining"}]}',
+     "duplicate key 'amount'"),
+    ('{"total": 100, "items": [{"name": "D", "amount": 100, '
+     '"category": "dining"}], "plugins": ["ihg_voucher"], '
+     '"plugin_config": {"ihg_voucher": {"voucher_value_local": 20, '
+     '"payable": 999, "payable": 0}}}',
+     "duplicate key 'payable'"),
+]:
+    code, out = cli("check", write_bill("g4.json", raw=raw))
+    ok(code == 3 and frag in out and "PASS" not in out, (raw, code, out))
+
+# note: top-level and item remarks are allowed (string), ignored by
+# checks; non-string note and other unknown keys still error
+ctx, e = reconcile({"total": 100, "note": "paid by card ending 1234",
+                    "items": [{"name": "D", "amount": 100,
+                               "category": "dining",
+                               "note": "with Mengli"}]})
+ok(not e and ctx["aligned"], (ctx, e))
+code, out = cli("check", write_bill("note.json", {
+    "currency": "USD", "total": 100, "note": "remark",
+    "items": [{"name": "D", "amount": 100, "category": "dining",
+               "note": "item remark"}],
+    "plugins": ["ihg_voucher"],
+    "plugin_config": {"ihg_voucher": {"voucher_value_local": 20}}}))
+ok(code == 0 and "Vouchers to use: 5" in out and "PASS" in out,
+   (code, out))
+for bad, frag in [
+    ({"total": 1, "note": 123,
+      "items": [{"name": "x", "amount": 1}]}, "note is not a string"),
+    ({"total": 1, "note": None,
+      "items": [{"name": "x", "amount": 1}]}, "note is not a string"),
+    ({"total": 1, "items": [{"name": "x", "amount": 1, "note": ["a"]}]},
+     "items[0].note is not a string"),
+    ({"total": 1, "notes": "typo",
+      "items": [{"name": "x", "amount": 1}]}, "unknown key 'notes'"),
+]:
+    ctx, e = reconcile(bad)
+    ok(ctx is None and any(frag in x for x in e), (bad, e))
 
 print(f"{passed} tests passed")
