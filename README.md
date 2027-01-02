@@ -70,8 +70,10 @@ allowed by default, including a tip-only category with no items in
 it. The restriction is near-miss spellings: a `tip_category` that is
 not a category on the bill but is within edit distance 1 of one
 (distance 2 for longer names, distance 3 with a shared 3-letter
-prefix — `dinning`/`dinnig`/`dinner` beside `dining`, or a
-case/whitespace variant) is an error, and so are two item categories
+prefix — `dinning`/`dinnig`/`dinner` beside `dining`, a
+case/whitespace variant, a plural/stem variant like `dinners`, or a
+prefix/token variant like `dining_tip`, `dining room` or
+`tip_dining`) is an error, and so are two item categories
 that are near-miss spellings of each other, because they would split
 one intended total and silently undercount whatever reads it. The
 thorough form is declaring a whitelist, `"categories": ["dining",

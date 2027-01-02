@@ -577,6 +577,43 @@ code, out = cli("check", write_bill(
     "g2_declared.json", dict(g2, categories=["dining", "dinner"])))
 ok(code == 0 and "Vouchers to use: 3" in out and "PASS" in out,
    (code, out))
+# K1: prefix/token/plural variants escaped the edit-distance check
+# ("dining_tip" beside "dining", distance >= 4, split the total and
+# undercounted vouchers while PASSing). Undeclared: exit 3.
+# Whitelist without it: whitelist error. Both declared: allowed.
+k1 = {"currency": "USD", "total": 117,
+      "items": [{"name": "D", "amount": 100, "category": "dining"},
+                {"name": "T", "amount": 17, "category": "dining_tip"}],
+      "plugins": ["ihg_voucher"],
+      "plugin_config": {"ihg_voucher": {"voucher_value_local": 20}}}
+ctx, e = reconcile(k1)
+ok(ctx is None and any("similar spellings" in x for x in e), e)
+code, out = cli("check", write_bill("k1.json", k1))
+ok(code == 3 and "PASS" not in out
+   and "Vouchers to use" not in out, (code, out))
+ctx, e = reconcile(dict(k1, categories=["dining", "other"]))
+ok(ctx is None and any("items[1].category 'dining_tip' is not in "
+                       "declared categories" in x for x in e), e)
+code, out = cli("check", write_bill(
+    "k1_declared.json", dict(k1, categories=["dining", "dining_tip"])))
+ok(code == 0 and "Vouchers to use: 5" in out and "PASS" in out,
+   (code, out))
+# Other K1 shapes: separator suffix, token inside, plural/stem
+for variant in ("dining room", "tip_dining", "dinners", "meals"):
+    base = "meal" if variant == "meals" else "dining"
+    ctx, e = reconcile({"total": 30, "items": [
+        {"name": "A", "amount": 10, "category": base},
+        {"name": "B", "amount": 20, "category": variant}]})
+    ok(ctx is None and any("similar spellings" in x for x in e),
+       (variant, e))
+# ...without misfiring on genuinely distinct categories
+for pair in (("lounge", "lunch"), ("spa", "service_charge"),
+             ("tea", "teahouse"), ("bar", "minibar")):
+    ctx, e = reconcile({"total": 30, "items": [
+        {"name": "A", "amount": 10, "category": pair[0]},
+        {"name": "B", "amount": 20, "category": pair[1]}]})
+    ok(not e, (pair, e))
+
 # Whitelist validation: shape, duplicates/variants, default "other"
 for cats, frag in [([], "categories must be a non-empty list"),
                    ("dining", "categories must be a non-empty list"),

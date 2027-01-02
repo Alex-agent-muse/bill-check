@@ -49,6 +49,7 @@ capped (rule undecided) but the deduction amount is always printed.
 """
 import difflib
 import math
+import re
 from decimal import Decimal, localcontext
 from fractions import Fraction
 
@@ -137,32 +138,86 @@ def _edit_distance(a, b, cap=2):
     return prev[-1]
 
 
+def _category_stem(name):
+    """Crude plural stem: dinners->dinner, dishes->dish,
+    categories->category. Only used to compare category names for
+    similarity, never to rename or merge them."""
+    if len(name) > 4 and name.endswith("ies"):
+        return name[:-3] + "y"
+    if len(name) > 5 and name.endswith(("ches", "shes", "sses",
+                                       "xes", "zes")):
+        return name[:-2]
+    if len(name) > 4 and name.endswith("s") and not name.endswith("ss"):
+        return name[:-1]
+    return name
+
+
 def _similar_category(a, b):
-    """True if a looks like a misspelling of b (see core for rationale):
-    equal ignoring case/whitespace, edit distance 1, distance 2 for
-    longer names, or distance 3 with a shared 3-letter prefix
-    ("dinner" beside "dining"). Distinct custom categories far from
-    b are unaffected; categories explicitly declared distinct in the
-    bill's "categories" whitelist are exempt (handled by caller)."""
+    """True if a looks like a variant of b rather than a distinct
+    category (K1: edit distance alone missed "dining_tip" beside
+    "dining", distance >= 4, which split the total and undercounted
+    vouchers while PASSing). Similar means any of:
+    - equal ignoring case/whitespace, or equal plural stems
+      ("dinners"/"dinner");
+    - edit distance 1, distance 2 for longer names ("dinnig"), or
+      distance 3 with a shared 3-letter prefix ("dinner"/"dining";
+      the prefix requirement keeps "lounge"/"lunch" allowed);
+    - one name is a prefix of the other, separators ignored
+      ("dining"/"dining_tip", "dining"/"dining room",
+      "dining"/"diningroom"), or one name appears as a whole
+      separator-delimited token inside the other ("dining"/
+      "tip_dining"). The shorter name needs >= 4 characters so
+      short distinct names ("tea"/"teahouse", "bar"/"car") stay
+      allowed.
+    Distinct custom categories far from every existing one ("spa",
+    "service_charge") are not similar and stay allowed; a genuinely
+    distinct category this close to another must be renamed, or both
+    declared in "categories" as explicitly distinct (caller exempts
+    declared pairs) -- silently splitting a category total
+    undercounts money, the worse failure for this tool.
+    KEEP IN SYNC: duplicated in core bill_check.py and
+    plugins/ihg_voucher.py (plugins stay low-coupling, no import of
+    the core); change both together."""
     na, nb = a.strip().casefold(), b.strip().casefold()
     if na == nb:
         return True
     if not na or not nb:
         return False
-    if min(len(na), len(nb)) < 4 and na[0] != nb[0]:
-        return False
-    dist = _edit_distance(na, nb, cap=3)
-    if dist <= 1 or (dist == 2 and max(len(na), len(nb)) >= 6):
+    # Plural/stem variants, compared on stems as well as raw names
+    # ("dinners" vs "dining": stems "dinner"/"dining" hit the
+    # distance-3/shared-prefix rule below).
+    sa, sb = _category_stem(na), _category_stem(nb)
+    if sa == sb and len(sa) >= 3:
         return True
-    if dist == 3 and max(len(na), len(nb)) >= 6:
-        prefix = 0
-        for ca, cb in zip(na, nb):
-            if ca != cb:
-                break
-            prefix += 1
-        return prefix >= 3
+    # Prefix / token containment, separators ignored.
+    ca = re.sub(r"[\s_\-]+", "", na)
+    cb = re.sub(r"[\s_\-]+", "", nb)
+    short, long_ = (ca, cb) if len(ca) <= len(cb) else (cb, ca)
+    if len(short) >= 4 and long_.startswith(short):
+        return True
+    tokens_a = [t for t in re.split(r"[\s_\-]+", na) if t]
+    tokens_b = [t for t in re.split(r"[\s_\-]+", nb) if t]
+    if len(tokens_a) == 1 and len(tokens_a[0]) >= 4 \
+            and tokens_a[0] in tokens_b:
+        return True
+    if len(tokens_b) == 1 and len(tokens_b[0]) >= 4 \
+            and tokens_b[0] in tokens_a:
+        return True
+    if min(len(na), len(nb)) < 4 and na[0] != nb[0]:
+        return False  # short distinct names: "tea" vs "sea", "bar"/"car"
+    for x, y in ((na, nb), (sa, sb)):
+        dist = _edit_distance(x, y, cap=3)
+        if dist <= 1 or (dist == 2 and max(len(x), len(y)) >= 6):
+            return True
+        if dist == 3 and max(len(x), len(y)) >= 6:
+            prefix = 0
+            for cx, cy in zip(x, y):
+                if cx != cy:
+                    break
+                prefix += 1
+            if prefix >= 3:
+                return True
     return False
-
 
 def _floor_log10(ratio):
     """floor(log10(ratio)) for a positive Fraction, exactly."""
